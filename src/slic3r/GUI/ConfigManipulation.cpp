@@ -1263,12 +1263,14 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, in
 
     WipeTowerWallType wipe_tower_wall_type = config->opt_enum<WipeTowerWallType>("wipe_tower_wall_type");
     bool have_rib_wall = (wipe_tower_wall_type == WipeTowerWallType::wtwRib)&&have_prime_tower&&!is_belt_printer;
+    // Orca: the circle wall is sized like the rib wall and flares by the extra rib length.
+    bool have_rib_like_wall = wipe_tower_wall_is_rib_like(wipe_tower_wall_type)&&have_prime_tower&&!is_belt_printer;
     const wxString rib_wall_reason = _L("Enable the prime tower with Rib walls on a non-belt printer to use this setting.");
     toggle_line("wipe_tower_cone_angle", have_prime_tower && supports_wipe_tower_2 && !is_belt_printer && wipe_tower_wall_type == WipeTowerWallType::wtwCone, -1, _L("Enable a Type 2 prime tower with Cone walls on a non-Bambu, non-belt printer."));
-    toggle_line("wipe_tower_extra_rib_length", have_rib_wall, -1, rib_wall_reason);
+    toggle_line("wipe_tower_extra_rib_length", have_rib_like_wall, -1, _L("Enable the prime tower with Rib or Circle walls on a non-belt printer to use this setting."));
     toggle_line("wipe_tower_rib_width", have_rib_wall, -1, rib_wall_reason);
     toggle_line("wipe_tower_fillet_wall", have_rib_wall, -1, rib_wall_reason);
-    toggle_field("prime_tower_width", have_prime_tower && !have_rib_wall && !is_belt_printer, -1, _L("Enable the prime tower on a non-belt printer and choose a wall type other than Rib to edit tower width."));
+    toggle_field("prime_tower_width", have_prime_tower && !have_rib_like_wall && !is_belt_printer, -1, _L("Enable the prime tower on a non-belt printer and choose a wall type other than Rib or Circle to edit tower width."));
 
     toggle_line("single_extruder_multi_material_priming", !bSEMM && have_prime_tower && supports_wipe_tower_2 && !is_belt_printer, -1, _L("Enable a Type 2 prime tower on a non-Bambu, non-belt printer and disable single extruder multimaterial mode."));
 

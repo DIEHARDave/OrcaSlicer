@@ -643,8 +643,13 @@ enum CounterboreHoleBridgingOption {
  enum WipeTowerWallType {
      wtwRectangle = 0,
      wtwCone,
-     wtwRib
+     wtwRib,
+     wtwCircle
  };
+
+// Orca: the circle wall is laid out like the rib wall (a square purge box with an outer wall that
+// bulges past it and flares toward the bed by the extra rib length); only the wall shape differs.
+inline bool wipe_tower_wall_is_rib_like(WipeTowerWallType type) { return type == wtwRib || type == wtwCircle; }
 
 // BBS
 enum ExtruderType {

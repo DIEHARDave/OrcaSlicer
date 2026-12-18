@@ -1031,8 +1031,10 @@ WipeTower::ToolChangeResult WipeTower2::construct_tcr(WipeTowerWriter2& writer,
 
 bool WipeTower2::use_gap_wall(const PrintConfig& config)
 {
-    // The cone wall has its own fully separate generator with no gap machinery.
-    return config.prime_tower_skip_points.value && config.wipe_tower_wall_type.value != wtwCone;
+    // The cone wall has its own fully separate generator with no gap machinery. Orca: neither has
+    // the circle wall, whose toolchange entries cross the inner box wall.
+    return config.prime_tower_skip_points.value && config.wipe_tower_wall_type.value != wtwCone &&
+           config.wipe_tower_wall_type.value != wtwCircle;
 }
 
 bool WipeTower2::wait_for_temp_enabled(const PrintConfig& config)
@@ -1773,7 +1775,7 @@ void WipeTower2::toolchange_Change(
         // in the layer — clear the widest of them, not just the rectangle, so the park point
         // and its drool stay off the tower.
         float min_x = 0.f, max_x = m_wipe_tower_width;
-        if (m_wall_type == (int)wtwRib) {
+        if (wipe_tower_wall_is_rib_like(WipeTowerWallType(m_wall_type))) {
             WipeTower::box_coordinates wt_box(Vec2f(0.f, 0.f), m_wipe_tower_width, m_layer_info->depth + m_perimeter_width);
             const BoundingBox rib_bbox = get_extents(generate_rib_polygon(wt_box)); // the fillet stays within this bbox
             min_x = std::min(min_x, unscaled<float>(rib_bbox.min.x()));
@@ -2112,7 +2114,7 @@ WipeTower::ToolChangeResult WipeTower2::finish_layer()
         poly = generate_support_cone_wall(writer, wt_box, feedrate, infill_cone, spacing);
     } else {
         WipeTower::box_coordinates wt_box(Vec2f(0.f, 0.f), m_wipe_tower_width, m_layer_info->depth + m_perimeter_width);
-        poly = generate_support_rib_wall(writer, wt_box, feedrate, first_layer, m_wall_type == (int)wtwRib, true);
+        poly = generate_support_rib_wall(writer, wt_box, feedrate, first_layer, wipe_tower_wall_is_rib_like(WipeTowerWallType(m_wall_type)), true);
     }
 
     // brim (first layer only)
@@ -2500,8 +2502,8 @@ void WipeTower2::generate(std::vector<std::vector<WipeTower::ToolChangeResult>> 
     }
 #endif
 
-    if (m_wall_type == (int)wtwRib) {
-        // Rib wall: force a square tower like WipeTower::plan_tower_new(), ignoring the
+    if (wipe_tower_wall_is_rib_like(WipeTowerWallType(m_wall_type))) {
+        // Rib (or Orca circle) wall: force a square tower like WipeTower::plan_tower_new(), ignoring the
         // configured prime_tower_width (the GUI greys it out in rib mode). The planned depths
         // already include the extra-spacing factors, so sqrt(depth * width) preserves the
         // purge area. Replan every toolchange for the new width, then re-derive the depths.
@@ -2637,14 +2639,21 @@ Polygon WipeTower2::generate_rib_polygon(const WipeTower::box_coordinates& wt_bo
     line_1.translate(-y_shift);
     line_2.translate(-y_shift);
 
-    Polygon poly_1 = generate_rectange(line_1, diagonal_width);
-    Polygon poly_2 = generate_rectange(line_2, diagonal_width);
     Polygon poly;
     poly.points.push_back(Point::new_scale(wt_box.ld));
     poly.points.push_back(Point::new_scale(wt_box.rd));
     poly.points.push_back(Point::new_scale(wt_box.ru));
     poly.points.push_back(Point::new_scale(wt_box.lu));
 
+    if (m_wall_type == (int)wtwCircle) {
+        // Orca: a circle through the rib ends, so it flares toward the bed just as the ribs do.
+        Polygon circle = WipeTower::circle_section(a, b, float(unscaled(line_1.length())));
+        circle.translate(-y_shift);
+        return union_({circle, poly}).front();
+    }
+
+    Polygon poly_1 = generate_rectange(line_1, diagonal_width);
+    Polygon poly_2 = generate_rectange(line_2, diagonal_width);
     Polygons p_1_2 = union_({poly_1, poly_2, poly});
     // Polygon            res_poly = p_1_2.front();
     // for (auto &p : res_poly.points) res.push_back(unscale(p).cast<float>());
@@ -2666,7 +2675,8 @@ Polygon WipeTower2::generate_support_rib_wall(WipeTowerWriter2&                 
     Polygon   wall_polygon   = rib_wall ? generate_rib_polygon(wt_box) : generate_rectange_polygon(wt_box.ld, wt_box.ru);
     Polylines result_wall;
     Polygon   insert_skip_polygon;
-    if (m_used_fillet) {
+    const bool circle_wall = rib_wall && m_wall_type == (int)wtwCircle;
+    if (m_used_fillet && !circle_wall) { // Orca: a circle has no corners to round
         if (!rib_wall && m_y_shift > EPSILON) // do nothing because the fillet will cause it to be suspended.
         {
         } else {
@@ -2689,6 +2699,10 @@ Polygon WipeTower2::generate_support_rib_wall(WipeTowerWriter2&                 
         result_wall = construct_gap_for_skip_points(wall_polygon, layer_skip_points, m_wipe_tower_width, 2.5 * m_perimeter_width,
                                                    insert_skip_polygon);
     } else {
+        // Orca: the circle only touches the purge box at its corners, so the box gets its own wall
+        // as well, for the purge lines to end on.
+        if (circle_wall)
+            result_wall.push_back(to_polyline(generate_rectange_polygon(wt_box.ld, wt_box.ru)));
         result_wall.push_back(to_polyline(wall_polygon));
         insert_skip_polygon = wall_polygon;
     }

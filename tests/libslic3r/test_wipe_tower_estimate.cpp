@@ -28,6 +28,7 @@
 
 using namespace Slic3r;
 using Catch::Matchers::WithinAbs;
+using Catch::Matchers::WithinRel;
 
 // Rectangle wall, one nozzle, 100 mm3 prime volume on a 50 mm wide tower at 0.2 mm layers: one
 // purge is 10 mm of depth. The flush matrix is off here; the shipped-default case covers it.
@@ -274,11 +275,40 @@ TEST_CASE("A rib wall squares the tower and caps the rib width", "[WipeTowerEsti
     CHECK_THAT(estimate(config, 2, 0.2, 5.).depth, WithinAbs(2.5 / std::sqrt(2.) + 5., 1e-5));
 }
 
+TEST_CASE("A circle wall squares the tower and is as wide as its circle", "[WipeTowerEstimate]") {
+    DynamicPrintConfig config = make_config("circle");
+    // sqrt(200 / 0.2) = 31.62 mm square; the circle runs through its corners, so the footprint is
+    // the diagonal, widened by the polygon's vertices sitting just outside the true circle.
+    const double body       = std::sqrt(1000.);
+    const double vertex_out = 1. / std::cos(M_PI / WipeTower::CIRCLE_WALL_SEGMENTS);
+    WipeTowerFootprint fp = estimate(config, 3, 0.2, 5.);
+    CHECK_THAT(fp.depth, WithinAbs(body * std::sqrt(2.) * vertex_out, 1e-4));
+    CHECK_THAT(fp.width, WithinAbs(fp.depth, 1e-9));
+    // The extra rib length widens the circle's diameter by its full length.
+    config.set_key_value("wipe_tower_extra_rib_length", new ConfigOptionFloat(6.));
+    CHECK_THAT(estimate(config, 3, 0.2, 5.).depth, WithinAbs((body * std::sqrt(2.) + 6.) * vertex_out, 1e-4));
+}
+
+TEST_CASE("A circle wall section holds the whole purge box", "[WipeTowerEstimate]") {
+    const float   width = 30.f, depth = 20.f;
+    const Polygon box   = Polygon::new_scale({{0., 0.}, {width, 0.}, {width, depth}, {0., depth}});
+    // Asked for less than the diagonal, the circle still runs through the box corners.
+    const float   diameter = GENERATE(0.f, 50.f);
+    const Polygon circle   = WipeTower::circle_section(width, depth, diameter);
+    CHECK(circle.points.size() == size_t(WipeTower::CIRCLE_WALL_SEGMENTS));
+    CHECK(circle.is_counter_clockwise());
+    CHECK(diff(Polygons{box}, Polygons{circle}).empty());
+    const double expected = std::max(double(diameter), std::sqrt(double(width) * width + double(depth) * depth));
+    const BoundingBox bbox = get_extents(circle);
+    CHECK_THAT(unscaled(bbox.max.x() - bbox.min.x()), WithinRel(expected, 0.01));
+    CHECK_THAT(unscaled(bbox.max.y() - bbox.min.y()), WithinRel(expected, 0.01));
+}
+
 TEST_CASE("Every wall and tower type is read the same from a preset and a static config", "[WipeTowerEstimate]") {
     // The GUI, arrange and the CLI pass a DynamicPrintConfig whose enums are
     // ConfigOptionEnumGeneric; Print passes a static config whose enums are ConfigOptionEnum<T>.
     // Both the wall type and the planner selection are read by value, so both give the same shape.
-    const char *wall_type  = GENERATE("rectangle", "cone", "rib");
+    const char *wall_type  = GENERATE("rectangle", "cone", "rib", "circle");
     const char *tower_type = GENERATE("type1", "type2");
     DynamicPrintConfig preset = make_config(wall_type);
     preset.set_deserialize_strict("wipe_tower_type", tower_type);
@@ -297,7 +327,7 @@ TEST_CASE("Every wall and tower type is read the same from a preset and a static
     const WipeTowerFootprint fp          = estimate(preset, 3, 0.2, 5., type);
     const WipeTowerFootprint from_static = estimate(static_config, 3, 0.2, 5., type);
     CHECK(fp.depth > 0.);
-    if (std::string(wall_type) == "rib")
+    if (std::string(wall_type) == "rib" || std::string(wall_type) == "circle")
         CHECK_THAT(fp.width, WithinAbs(fp.depth, 1e-9));
     else
         CHECK_THAT(fp.width, WithinAbs(50., 1e-9));

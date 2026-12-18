@@ -1798,7 +1798,7 @@ float WipeTower::estimate_tower_blocks_depth(const std::vector<PurgeEstimate> &p
     return depth;
 }
 
-float WipeTower::rib_footprint_side(float width, float depth, float rib_width, float extra_rib_length, float max_height)
+float WipeTower::rib_footprint_side(float width, float depth, float rib_width, float extra_rib_length, float max_height, bool circle_wall)
 {
     if (width < EPSILON || depth < EPSILON)
         return 0.f;
@@ -1809,20 +1809,23 @@ float WipeTower::rib_footprint_side(float width, float depth, float rib_width, f
     if (depth + EPSILON < get_limit_depth_by_height(max_height))
         rib_length = std::max(rib_length, get_limit_depth_by_height(max_height) * float(std::sqrt(2.)));
     rib_length = std::max(diagonal, rib_length + extra_rib_length);
+    // Orca: the circle wall's first layer is a circle as wide as the ribs are long.
+    if (circle_wall)
+        return std::max(rib_length / float(std::cos(M_PI / CIRCLE_WALL_SEGMENTS)), std::max(width, depth));
     // Half the extension at each end of the diagonal plus half the rib width, projected onto the axes.
     const float rib_w    = std::min(rib_width, std::min(width, depth) / 2.f);
     const float per_side = ((rib_length - diagonal) / 2.f + rib_w / 2.f) / float(std::sqrt(2.));
     return std::max(width, depth) + 2.f * per_side;
 }
 
-float WipeTower::estimate_rib_tower_bbox_side(const std::vector<PurgeEstimate> &purges, float width, float layer_height, float nozzle_diameter, float extra_spacing, float rib_width, float extra_rib_length, float max_height)
+float WipeTower::estimate_rib_tower_bbox_side(const std::vector<PurgeEstimate> &purges, float width, float layer_height, float nozzle_diameter, float extra_spacing, float rib_width, float extra_rib_length, float max_height, bool circle_wall)
 {
     if (purges.empty() || width < EPSILON || layer_height < EPSILON || nozzle_diameter < EPSILON)
         return 0.f;
     const float pw     = nozzle_diameter * 1.25f; // Width_To_Nozzle_Ratio
     const float square = align_ceil(std::sqrt(estimate_tower_blocks_depth(purges, width, layer_height, nozzle_diameter, extra_spacing) * width), pw);
     const float depth  = estimate_tower_blocks_depth(purges, square, layer_height, nozzle_diameter, extra_spacing);
-    return rib_footprint_side(square, depth, rib_width, extra_rib_length, max_height);
+    return rib_footprint_side(square, depth, rib_width, extra_rib_length, max_height, circle_wall);
 }
 
 Vec2f WipeTower::move_box_inside_polygon(const BoundingBox &box, const Polygons &polygons, coord_t offset)
@@ -1877,8 +1880,25 @@ Vec2f WipeTower::move_box_inside_polygon(const BoundingBox &box, const Polygons 
     return unscaled<float>(Point(shift + hi));
 }
 
-Polygon WipeTower::rib_section(float width, float depth, float rib_length, float rib_width,bool fillet_wall)
+Polygon WipeTower::circle_section(float width, float depth, float diameter)
 {
+    const double diag   = std::sqrt(double(width) * width + double(depth) * depth);
+    const double radius = std::max(double(diameter), diag) / 2. / std::cos(M_PI / CIRCLE_WALL_SEGMENTS);
+    const Vec2d  center(width / 2., depth / 2.);
+    Polygon      res;
+    res.points.reserve(CIRCLE_WALL_SEGMENTS);
+    for (int i = 0; i < CIRCLE_WALL_SEGMENTS; ++i) {
+        // Start at -135 degrees (toward the box's lower left corner), counter-clockwise.
+        const double a = -0.75 * M_PI + 2. * M_PI * double(i) / CIRCLE_WALL_SEGMENTS;
+        res.points.push_back(Point::new_scale(center.x() + radius * std::cos(a), center.y() + radius * std::sin(a)));
+    }
+    return res;
+}
+
+Polygon WipeTower::rib_section(float width, float depth, float rib_length, float rib_width,bool fillet_wall, bool circle_wall)
+{
+    if (circle_wall)
+        return circle_section(width, depth, rib_length);
     Polygon res;
     res.points.resize(16);
     float              theta     = std::atan(width / depth);
@@ -1919,11 +1939,11 @@ Polygon WipeTower::rib_section(float width, float depth, float rib_length, float
     return res;
 }
 
-TriangleMesh WipeTower::its_make_rib_tower(float width, float depth, float height, float rib_length, float rib_width, bool fillet_wall)
+TriangleMesh WipeTower::its_make_rib_tower(float width, float depth, float height, float rib_length, float rib_width, bool fillet_wall, bool circle_wall)
 {
     TriangleMesh res;
-    Polygon      bottom = rib_section(width, depth, rib_length, rib_width, fillet_wall);
-    Polygon      top    = rib_section(width, depth, std::sqrt(width * width + depth * depth), rib_width, fillet_wall);
+    Polygon      bottom = rib_section(width, depth, rib_length, rib_width, fillet_wall, circle_wall);
+    Polygon      top    = rib_section(width, depth, std::sqrt(width * width + depth * depth), rib_width, fillet_wall, circle_wall);
     if (fillet_wall)
         assert(bottom.points.size() == top.points.size());
     int     offset       = bottom.points.size();
@@ -1997,9 +2017,11 @@ WipeTower::WipeTower(const PrintConfig& config, int plate_idx, Vec3d plate_origi
     m_wrapping_detection_layers(config.wrapping_detection_layers.value && (config.wrapping_exclude_area.values.size() > 2)),
     m_slice_used_filaments(slice_used_filaments.size()),
     m_is_multi_extruder(config.nozzle_diameter.size() > 1),
-    m_use_gap_wall(config.prime_tower_skip_points.value),
+    // Orca: the circle wall has no gap machinery; its toolchange entries cross the inner box wall.
+    m_use_gap_wall(config.prime_tower_skip_points.value && config.wipe_tower_wall_type.value != WipeTowerWallType::wtwCircle),
     // Orca: rib-wall options live under wipe_tower_* names and the wall type is an enum
-    m_use_rib_wall(config.wipe_tower_wall_type.value == WipeTowerWallType::wtwRib),
+    m_use_rib_wall(wipe_tower_wall_is_rib_like(config.wipe_tower_wall_type.value)),
+    m_use_circle_wall(config.wipe_tower_wall_type.value == WipeTowerWallType::wtwCircle),
     m_extra_rib_length((float)config.wipe_tower_extra_rib_length.value),
     m_rib_width((float)config.wipe_tower_rib_width.value),
     m_used_fillet(config.wipe_tower_fillet_wall.value),
@@ -5323,14 +5345,21 @@ Polygon WipeTower::generate_rib_polygon(const box_coordinates &wt_box)
     line_1.translate(-y_shift);
     line_2.translate(-y_shift);
 
-    Polygon poly_1 = generate_rectange(line_1, diagonal_width);
-    Polygon poly_2 = generate_rectange(line_2, diagonal_width);
     Polygon poly;
     poly.points.push_back(Point::new_scale(wt_box.ld));
     poly.points.push_back(Point::new_scale(wt_box.rd));
     poly.points.push_back(Point::new_scale(wt_box.ru));
     poly.points.push_back(Point::new_scale(wt_box.lu));
 
+    if (m_use_circle_wall) {
+        // Orca: a circle through the rib ends, so it flares toward the bed just as the ribs do.
+        Polygon circle = circle_section(a, b, float(unscaled(line_1.length())));
+        circle.translate(-y_shift);
+        return union_({circle, poly}).front();
+    }
+
+    Polygon poly_1 = generate_rectange(line_1, diagonal_width);
+    Polygon poly_2 = generate_rectange(line_2, diagonal_width);
     Polygons           p_1_2    = union_({poly_1, poly_2, poly});
     //Polygon            res_poly = p_1_2.front();
     //for (auto &p : res_poly.points) res.push_back(unscale(p).cast<float>());
@@ -5364,7 +5393,7 @@ Polygon WipeTower::generate_support_wall_new(WipeTowerWriter &writer, const box_
     Polygon wall_polygon   = rib_wall ? generate_rib_polygon(wt_box) : generate_rectange_polygon(wt_box.ld, wt_box.ru);
     Polylines result_wall;
     Polygon   insert_skip_polygon;
-    if (m_used_fillet) {
+    if (m_used_fillet && !m_use_circle_wall) { // Orca: a circle has no corners to round
         if (!rib_wall && m_y_shift > EPSILON)// do nothing because the fillet will cause it to be suspended.
         {
         } else {
@@ -5379,6 +5408,10 @@ Polygon WipeTower::generate_support_wall_new(WipeTowerWriter &writer, const box_
         result_wall = construct_gap_for_skip_points(wall_polygon, m_wall_skip_points[m_cur_layer_id], m_wipe_tower_width, 2.5 * m_perimeter_width, insert_skip_polygon);
     }
     else {
+        // Orca: the circle only touches the purge box at its corners, so the box gets its own wall
+        // as well, for the purge lines to end on.
+        if (m_use_circle_wall && rib_wall)
+            result_wall.push_back(to_polyline(generate_rectange_polygon(wt_box.ld, wt_box.ru)));
         result_wall.push_back(to_polyline(wall_polygon));
         insert_skip_polygon = wall_polygon;
     }

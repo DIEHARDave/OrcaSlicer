@@ -58,9 +58,15 @@ public:
     static float get_wrapping_detection_depth();
     // Line width of the nozzle-change purge lines at this nozzle diameter.
     static float nozzle_change_perimeter_width(float nozzle_diameter);
-    static TriangleMesh                 its_make_rib_tower(float width, float depth, float height, float rib_length, float rib_width, bool fillet_wall);
+    static TriangleMesh                 its_make_rib_tower(float width, float depth, float height, float rib_length, float rib_width, bool fillet_wall, bool circle_wall = false);
     static TriangleMesh                 its_make_rib_brim(const Polygon& brim, float layer_height);
-    static Polygon                      rib_section(float width, float depth, float rib_length, float rib_width, bool fillet_wall);
+    static Polygon                      rib_section(float width, float depth, float rib_length, float rib_width, bool fillet_wall, bool circle_wall = false);
+    // Orca: circle wall. A circle centered on the width x depth purge box, of the given diameter but
+    // never smaller than the box diagonal, so the box always fits inside. The vertices sit slightly
+    // outside the true circle so the chords between them still clear the box corners. Always
+    // CIRCLE_WALL_SEGMENTS points, so sections of different diameters can be lofted into a mesh.
+    static constexpr int                CIRCLE_WALL_SEGMENTS = 96;
+    static Polygon                      circle_section(float width, float depth, float diameter);
     // One filament's share of a Type1 tower layer, as plan_tower_new() reserves it.
     struct PurgeEstimate
     {
@@ -75,10 +81,10 @@ public:
     static float estimate_tower_blocks_depth(const std::vector<PurgeEstimate> &purges, float width, float layer_height, float nozzle_diameter, float extra_spacing);
     // Side of the square bounding a rib-wall tower's first layer, brim excluded: the body plus the
     // rib bulge, with the ribs extended to the height-based minimum as both generators do.
-    static float rib_footprint_side(float width, float depth, float rib_width, float extra_rib_length, float max_height);
+    static float rib_footprint_side(float width, float depth, float rib_width, float extra_rib_length, float max_height, bool circle_wall = false);
     // Type1 rib tower: plan_tower_new() squares the tower from the depth at the configured width,
     // then re-plans the depth at the squared width.
-    static float estimate_rib_tower_bbox_side(const std::vector<PurgeEstimate> &purges, float width, float layer_height, float nozzle_diameter, float extra_spacing, float rib_width, float extra_rib_length, float max_height);
+    static float estimate_rib_tower_bbox_side(const std::vector<PurgeEstimate> &purges, float width, float layer_height, float nozzle_diameter, float extra_spacing, float rib_width, float extra_rib_length, float max_height, bool circle_wall = false);
     // Translation that brings a footprint inside the printable outline, padded by offset. The prime
     // tower is validated against the real outline (see layered_print_cleareance_valid), so clamping
     // against the bounding box alone would leave it off a delta or hexagonal bed. box and polygons
@@ -526,6 +532,7 @@ private:
     bool               m_is_multi_extruder{false};
     bool               m_use_gap_wall{false};
     bool               m_use_rib_wall{false};
+    bool               m_use_circle_wall{false}; // Orca: circle wall; m_use_rib_wall is also set for it
     float              m_rib_length=0.f;
     float              m_rib_width=0.f;
     float              m_extra_rib_length=0.f;

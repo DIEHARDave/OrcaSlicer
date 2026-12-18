@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <initializer_list>
 #include <limits>
+#include <set>
 #include "libslic3r/Model.hpp"
 #include "libslic3r/Layer.hpp"
 #include "libslic3r/Machine.hpp"
@@ -773,6 +774,14 @@ TEST_CASE("Validation is given the tower's effective width, not the configured o
         CHECK_THAT(data.width, Catch::Matchers::WithinAbs(data.depth, 1e-4));
         CHECK(data.width > 0.f);
     }
+
+    SECTION("a circle wall reports the squared footprint") {
+        const DynamicPrintConfig config = tower_estimate_config("circle");
+        init_print({ cube(20) }, print, model, config);
+        const WipeTowerData &data = print.wipe_tower_data(2);
+        CHECK_THAT(data.width, Catch::Matchers::WithinAbs(data.depth, 1e-4));
+        CHECK(data.width > 0.f);
+    }
 }
 
 TEST_CASE("Generating the tower keeps its reported width current", "[WipeTower]")
@@ -1214,6 +1223,59 @@ TEST_CASE("Only a cone wall gives the tower a stabilization cone", "[WipeTower]"
         CHECK(unscaled(footprint.min.y()) > plate_max_y);
         CHECK_FALSE(print.get_conflict_result().has_value());
     }
+}
+
+TEST_CASE("A circle wall tower prints a round outer wall", "[WipeTower]")
+{
+    // Two 20 mm cubes on filaments 1 and 2 change filament on every 0.2 mm layer. On a layer above
+    // the brim, the tower's farthest moves from its center lie on the circle wall, at many angles;
+    // a rectangle or rib wall reaches that far only at a few corners.
+    const std::string tower_type = GENERATE("type1", "type2");
+    DynamicPrintConfig config = tower_estimate_config("circle");
+    config.set_deserialize_strict({ { "wipe_tower_type", tower_type },
+                                    { "wipe_tower_x",    "120" },
+                                    { "wipe_tower_y",    "120" } });
+    const std::vector<std::vector<ConfigBase::SetDeserializeItem>> overrides = { {}, { { "extruder", "2" } } };
+    Print print;
+    Model model;
+    init_print({ cube(20), cube(20) }, print, model, config, &overrides);
+    const std::string gcode = Slic3r::Test::gcode(print);
+    REQUIRE(print.has_wipe_tower());
+
+    // Extrusion end points under the prime tower's role tag on the layer at z = 2 mm, inside the
+    // tower's first-layer footprint (which holds the brim, so every layer above it).
+    BoundingBoxf footprint;
+    for (const Point &corner : print.first_layer_wipe_tower_corners())
+        footprint.merge(unscaled(corner));
+    std::vector<Vec2d> points;
+    bool               in_tower = false;
+    GCodeReader        parser;
+    parser.apply_config(print.config());
+    parser.parse_buffer(gcode, [&](GCodeReader &self, const GCodeReader::GCodeLine &line) {
+        const std::string_view raw = line.raw();
+        if (raw.rfind(";TYPE:", 0) == 0 || raw.rfind("; FEATURE: ", 0) == 0)
+            in_tower = raw.find("Prime tower") != std::string_view::npos;
+        else if (in_tower && line.extruding(self) && std::abs(self.z() - 2.) < 0.01)
+            if (const Vec2d pt(line.new_X(self), line.new_Y(self)); footprint.contains(pt))
+                points.emplace_back(pt);
+    });
+    INFO("tower type " << tower_type << ", " << points.size() << " tower points");
+    REQUIRE(points.size() > 4);
+
+    BoundingBoxf bbox;
+    for (const Vec2d &pt : points)
+        bbox.merge(pt);
+    const Vec2d center = bbox.center();
+    double      radius = 0.;
+    for (const Vec2d &pt : points)
+        radius = std::max(radius, (pt - center).norm());
+    std::set<int> directions; // 10 degree sectors holding a point on the circle
+    for (const Vec2d &pt : points)
+        if ((pt - center).norm() > 0.97 * radius)
+            directions.insert(int(std::floor((std::atan2(pt.y() - center.y(), pt.x() - center.x()) + M_PI) / (M_PI / 18.))));
+    CHECK(directions.size() >= 24);
+    // A circle's bounding box is square.
+    CHECK_THAT(bbox.size().x(), Catch::Matchers::WithinRel(bbox.size().y(), 0.05));
 }
 
 TEST_CASE("The conflict check finds a Type 2 tower over an object on every plate", "[WipeTower][Regression]")

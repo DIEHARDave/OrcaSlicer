@@ -1054,7 +1054,7 @@ static std::vector<Vec2d> get_path_of_change_filament(const Print& print)
         // itself, so a start between the wall and the brim edge still gets routed in through
         // the wall opening. Test the rotated polygon, not its bounding box — at angles off the
         // axes the box's corner triangles cover most of the brim ring.
-        const float body_width = gcodegen.m_config.wipe_tower_wall_type.value == WipeTowerWallType::wtwRib ? m_wipe_tower_depth : m_right;
+        const float body_width = wipe_tower_wall_is_rib_like(gcodegen.m_config.wipe_tower_wall_type.value) ? m_wipe_tower_depth : m_right;
         if (tower_polygon(BoundingBoxf(Vec2d(0., 0.), Vec2d(body_width, m_wipe_tower_depth))).contains(route_start))
             return {};
 
