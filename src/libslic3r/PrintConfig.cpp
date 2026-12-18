@@ -8852,7 +8852,7 @@ void PrintConfigDef::init_fff_params()
                     "1. Rectangle: A rectangle with fixed width and height.\n"
                     "2. Cone: A cone with a fillet at the bottom to help stabilize the wipe tower.\n"
                     "3. Rib: The default wall type, which adds four ribs to the tower wall for enhanced stability.\n"
-                    "4. Circle: A round outer wall around the purge area. It flares toward the bed by the extra rib length.");
+                    "4. Circle: A round tower. A Type 2 tower purges inside the circle; a Type 1 tower runs the round wall around its square purge area, flared toward the bed by the extra rib length.");
     def->enum_keys_map = &ConfigOptionEnum<WipeTowerWallType>::get_enum_values();
     def->enum_values.emplace_back("rectangle");
     def->enum_values.emplace_back("cone");
@@ -8869,7 +8869,7 @@ void PrintConfigDef::init_fff_params()
     def->label    = L("Extra rib length");
     def->tooltip  = L("Positive values can increase the size of the rib wall, while negative values can reduce the size. "
                        "However, the size of the rib wall can not be smaller than that determined by the cleaning volume.\n"
-                       "With the Circle wall, this widens the circle's diameter at the bed; it narrows to the purge area at the top.");
+                       "With the Circle wall on a Type 1 tower, this widens the circle's diameter at the bed; it narrows to the purge area at the top.");
     def->sidetext = L("mm");	// millimeters, CIS languages need translation
     def->max      = 300;
     def->mode     = comAdvanced;

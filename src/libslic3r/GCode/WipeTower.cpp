@@ -1880,9 +1880,9 @@ Vec2f WipeTower::move_box_inside_polygon(const BoundingBox &box, const Polygons 
     return unscaled<float>(Point(shift + hi));
 }
 
-Polygon WipeTower::circle_section(float width, float depth, float diameter)
+Polygon WipeTower::circle_section(float width, float depth, float diameter, bool around_box)
 {
-    const double diag   = std::sqrt(double(width) * width + double(depth) * depth);
+    const double diag   = around_box ? std::sqrt(double(width) * width + double(depth) * depth) : 0.;
     const double radius = std::max(double(diameter), diag) / 2. / std::cos(M_PI / CIRCLE_WALL_SEGMENTS);
     const Vec2d  center(width / 2., depth / 2.);
     Polygon      res;
@@ -1895,10 +1895,10 @@ Polygon WipeTower::circle_section(float width, float depth, float diameter)
     return res;
 }
 
-Polygon WipeTower::rib_section(float width, float depth, float rib_length, float rib_width,bool fillet_wall, bool circle_wall)
+Polygon WipeTower::rib_section(float width, float depth, float rib_length, float rib_width,bool fillet_wall, int circle_wall)
 {
-    if (circle_wall)
-        return circle_section(width, depth, rib_length);
+    if (circle_wall != cwsNone)
+        return circle_section(width, depth, rib_length, circle_wall == cwsAroundBox);
     Polygon res;
     res.points.resize(16);
     float              theta     = std::atan(width / depth);
@@ -1939,11 +1939,13 @@ Polygon WipeTower::rib_section(float width, float depth, float rib_length, float
     return res;
 }
 
-TriangleMesh WipeTower::its_make_rib_tower(float width, float depth, float height, float rib_length, float rib_width, bool fillet_wall, bool circle_wall)
+TriangleMesh WipeTower::its_make_rib_tower(float width, float depth, float height, float rib_length, float rib_width, bool fillet_wall, int circle_wall)
 {
     TriangleMesh res;
     Polygon      bottom = rib_section(width, depth, rib_length, rib_width, fillet_wall, circle_wall);
-    Polygon      top    = rib_section(width, depth, std::sqrt(width * width + depth * depth), rib_width, fillet_wall, circle_wall);
+    // Orca: an inscribed circle tower does not flare; it is as wide at the top as at the bed.
+    const float  top_length = circle_wall == cwsInscribed ? rib_length : std::sqrt(width * width + depth * depth);
+    Polygon      top    = rib_section(width, depth, top_length, rib_width, fillet_wall, circle_wall);
     if (fillet_wall)
         assert(bottom.points.size() == top.points.size());
     int     offset       = bottom.points.size();
@@ -5353,7 +5355,7 @@ Polygon WipeTower::generate_rib_polygon(const box_coordinates &wt_box)
 
     if (m_use_circle_wall) {
         // Orca: a circle through the rib ends, so it flares toward the bed just as the ribs do.
-        Polygon circle = circle_section(a, b, float(unscaled(line_1.length())));
+        Polygon circle = circle_section(a, b, float(unscaled(line_1.length())), true);
         circle.translate(-y_shift);
         return union_({circle, poly}).front();
     }

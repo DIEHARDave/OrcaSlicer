@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <initializer_list>
 #include <limits>
+#include <map>
 #include <set>
 #include "libslic3r/Model.hpp"
 #include "libslic3r/Layer.hpp"
@@ -1276,6 +1277,125 @@ TEST_CASE("A circle wall tower prints a round outer wall", "[WipeTower]")
     CHECK(directions.size() >= 24);
     // A circle's bounding box is square.
     CHECK_THAT(bbox.size().x(), Catch::Matchers::WithinRel(bbox.size().y(), 0.05));
+}
+
+TEST_CASE("A Type 2 circle wall tower purges inside the circle", "[WipeTower]")
+{
+    // Two 20 mm cubes on filaments 1 and 2 change filament on every 0.2 mm layer. Every tower move
+    // on a layer above the brim stays inside the circle the tower reports, and the purge covers the
+    // circle rather than a square inside it: moves reach the circle's edge at many angles.
+    DynamicPrintConfig config = tower_estimate_config("circle");
+    config.set_deserialize_strict({ { "wipe_tower_type", "type2" },
+                                    { "wipe_tower_x",    "120" },
+                                    { "wipe_tower_y",    "120" } });
+    const std::vector<std::vector<ConfigBase::SetDeserializeItem>> overrides = { {}, { { "extruder", "2" } } };
+    Print print;
+    Model model;
+    init_print({ cube(20), cube(20) }, print, model, config, &overrides);
+    const std::string gcode = Slic3r::Test::gcode(print);
+    REQUIRE(print.has_wipe_tower());
+    const WipeTowerData &data = print.wipe_tower_data();
+    CHECK_THAT(data.width, Catch::Matchers::WithinAbs(data.depth, 1e-4));
+
+    BoundingBoxf footprint;
+    for (const Point &corner : print.first_layer_wipe_tower_corners())
+        footprint.merge(unscaled(corner));
+    std::vector<Vec2d>                  points;
+    std::vector<std::pair<Vec2d, Vec2d>> segments;
+    bool               in_tower = false;
+    GCodeReader        parser;
+    parser.apply_config(print.config());
+    parser.parse_buffer(gcode, [&](GCodeReader &self, const GCodeReader::GCodeLine &line) {
+        const std::string_view raw = line.raw();
+        if (raw.rfind(";TYPE:", 0) == 0 || raw.rfind("; FEATURE: ", 0) == 0)
+            in_tower = raw.find("Prime tower") != std::string_view::npos;
+        else if (in_tower && line.extruding(self) && std::abs(self.z() - 2.) < 0.01)
+            if (const Vec2d pt(line.new_X(self), line.new_Y(self)); footprint.contains(pt)) {
+                points.emplace_back(pt);
+                segments.emplace_back(Vec2d(self.x(), self.y()), pt);
+            }
+    });
+    REQUIRE(points.size() > 20);
+
+    BoundingBoxf bbox;
+    for (const Vec2d &pt : points)
+        bbox.merge(pt);
+    const Vec2d  center = bbox.center();
+    const double radius = data.width / 2.;
+    INFO("tower diameter " << data.width << ", printed extent " << bbox.size().x() << " x " << bbox.size().y());
+    CHECK_THAT(bbox.size().x(), Catch::Matchers::WithinAbs(data.width, 1.));
+    CHECK_THAT(bbox.size().y(), Catch::Matchers::WithinAbs(data.width, 1.));
+    std::set<int> sectors; // 10 degree sectors holding a point near the edge
+    for (const Vec2d &pt : points) {
+        const double r = (pt - center).norm();
+        CHECK(r < radius + 0.3);
+        if (r > radius - 1.5)
+            sectors.insert(int(std::floor((std::atan2(pt.y() - center.y(), pt.x() - center.x()) + M_PI) / (M_PI / 18.))));
+    }
+    CHECK(sectors.size() >= 30);
+
+    // No square inside the circle: a square through the wall would leave an empty segment of the
+    // circle beyond each of its sides. Points out there, on the axes, lie on purge rows. The purge
+    // (500 mm2 a layer) covers most of the circle, so all but the probe in the sparse fill do.
+    auto distance_to_extrusion = [&segments](const Vec2d &p) {
+        double best = std::numeric_limits<double>::max();
+        for (const auto &[a, b] : segments) {
+            const Vec2d  ab = b - a;
+            const double t  = ab.squaredNorm() > 0. ? std::clamp((p - a).dot(ab) / ab.squaredNorm(), 0., 1.) : 0.;
+            best = std::min(best, (a + t * ab - p).norm());
+        }
+        return best;
+    };
+    int covered = 0;
+    for (const Vec2d &dir : { Vec2d(1., 0.), Vec2d(-1., 0.), Vec2d(0., 1.), Vec2d(0., -1.) })
+        if (distance_to_extrusion(center + 0.85 * radius * dir) < 1.)
+            ++covered;
+    CHECK(covered >= 3);
+}
+
+// Filament extruded under the prime tower's role tag on each layer of a Type 2 tower for two 20 mm
+// cubes on filaments 1 and 2, which change filament on every layer.
+static std::map<double, double> type2_tower_filament_by_layer(const char *wall_type)
+{
+    DynamicPrintConfig config = tower_estimate_config(wall_type);
+    config.set_deserialize_strict({ { "wipe_tower_type", "type2" },
+                                    { "wipe_tower_x",    "120" },
+                                    { "wipe_tower_y",    "120" } });
+    const std::vector<std::vector<ConfigBase::SetDeserializeItem>> overrides = { {}, { { "extruder", "2" } } };
+    Print print;
+    Model model;
+    init_print({ cube(20), cube(20) }, print, model, config, &overrides);
+    const std::string gcode = Slic3r::Test::gcode(print);
+
+    std::map<double, double> extruded;
+    bool                     in_tower = false;
+    GCodeReader              parser;
+    parser.apply_config(print.config());
+    parser.parse_buffer(gcode, [&](GCodeReader &self, const GCodeReader::GCodeLine &line) {
+        const std::string_view raw = line.raw();
+        if (raw.rfind(";TYPE:", 0) == 0 || raw.rfind("; FEATURE: ", 0) == 0)
+            in_tower = raw.find("Prime tower") != std::string_view::npos;
+        else if (in_tower && line.extruding(self))
+            extruded[std::round(self.z() * 100.) / 100.] += line.dist_E(self);
+    });
+    return extruded;
+}
+
+TEST_CASE("A Type 2 circle wall tower purges no less than a rectangle wall tower", "[WipeTower]")
+{
+    // The rectangle tower credits its sparse fill against the purge; the circle tower purges the
+    // full volume in its rows, so it extrudes at least as much on every layer with a tool change.
+    const std::map<double, double> rectangle = type2_tower_filament_by_layer("rectangle");
+    const std::map<double, double> circle    = type2_tower_filament_by_layer("circle");
+    REQUIRE(rectangle.size() > 10);
+    for (const auto &[z, e] : rectangle) {
+        if (z < 0.5 || z > 19.)
+            continue; // the first layer's brim and the last layer differ by design
+        const auto it = circle.find(z);
+        INFO("z " << z);
+        REQUIRE(it != circle.end());
+        CHECK(it->second > 0.95 * e);
+    }
 }
 
 TEST_CASE("The conflict check finds a Type 2 tower over an object on every plate", "[WipeTower][Regression]")

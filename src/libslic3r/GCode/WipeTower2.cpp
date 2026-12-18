@@ -1377,6 +1377,18 @@ WipeTower::ToolChangeResult WipeTower2::tool_change(size_t tool)
 		m_wipe_tower_width - m_perimeter_width,
         (tool != (unsigned int)(-1) ? wipe_area+m_depth_traversed-0.5f*m_perimeter_width
                                     : m_wipe_tower_depth-m_perimeter_width));
+    // Orca: Circle wall. The box starts at the band stack and is as wide as the narrowest chord of
+    // the ram band (or of the first wipe row), so ramming and loading stay inside the circle.
+    if (circle_purge()) {
+        const float y0 = m_circle_stack_start + m_depth_traversed;
+        float half = ramming_depth > 0.f ?
+                         std::min(circle_half_chord(y0, 0.5f * m_perimeter_width), circle_half_chord(y0 + ramming_depth, 0.5f * m_perimeter_width)) :
+                         circle_half_chord(y0 + 0.5f * wipe_row_spacing(is_first_layer()), 0.5f * m_perimeter_width);
+        half = std::max(half, 2.f * m_perimeter_width);
+        cleaning_box = WipeTower::box_coordinates(Vec2f(m_wipe_tower_width / 2.f - half, m_circle_stack_start), 2.f * half,
+                                                  tool != (unsigned int)(-1) ? wipe_area + m_depth_traversed - 0.5f * m_perimeter_width :
+                                                                               m_wipe_tower_depth - m_perimeter_width - m_circle_stack_start);
+    }
 
 	WipeTowerWriter2 writer(m_layer_height, m_perimeter_width, m_gcode_flavor, m_filpar, m_enable_arc_fitting, m_bbl_tags);
 	writer.set_extrusion_flow(m_extrusion_flow)
@@ -1423,7 +1435,8 @@ WipeTower::ToolChangeResult WipeTower2::tool_change(size_t tool)
                                 (is_first_layer() || m_filpar[tool].temperature == 0 ? m_filpar[tool].first_layer_temperature : m_filpar[tool].temperature);
         toolchange_Change(writer, tool, m_filpar[tool].material, wait_for_temp, true); // Change the tool, set a speed override for soluble and flex materials.
         toolchange_Load(writer, cleaning_box);
-        writer.travel(writer.x(), writer.y()-m_perimeter_width); // cooling and loading were done a bit down the road
+        if (! circle_purge())
+            writer.travel(writer.x(), writer.y()-m_perimeter_width); // cooling and loading were done a bit down the road
         int base_temp = is_first_layer() ? m_filpar[tool].first_layer_temperature : m_filpar[tool].temperature;
         if (interface_layer) {
             int interface_temp = m_filpar[tool].interface_print_temperature;
@@ -1440,6 +1453,12 @@ WipeTower::ToolChangeResult WipeTower2::tool_change(size_t tool)
                 writer.extrude_explicit(target_x, writer.y(), pre_len, 600.f);
             }
         }
+        if (circle_purge()) {
+            // Orca: the planned rows of the band, whole rows clipped to the circle.
+            const float dy   = wipe_row_spacing(is_first_layer());
+            const int   rows = std::max(1, int(std::lround((wipe_area - ramming_depth) / dy)));
+            toolchange_Wipe_circle(writer, m_circle_stack_start + m_depth_traversed + ramming_depth + 0.5f * dy, rows);
+        } else
         toolchange_Wipe(writer, cleaning_box, wipe_volume, interface_layer, false, fill_box);     // Wipe the newly loaded filament until the end of the assigned wipe area.
         if (interface_layer) {
             int interface_temp = m_filpar[tool].interface_print_temperature;
@@ -1522,7 +1541,7 @@ void WipeTower2::toolchange_Unload(
 
     // if the ending point of the ram would end up in mid air, align it with the end of the wipe tower:
     // (with a boundary wipe start the band is quantized to whole rows below, so no phase alignment is needed)
-    if (do_ramming && !boundary_wipe_start && (m_layer_info > m_plan.begin() && m_layer_info < m_plan.end() && (m_layer_info-1!=m_plan.begin() || !m_adhesion ))) {
+    if (do_ramming && !boundary_wipe_start && !circle_purge() && (m_layer_info > m_plan.begin() && m_layer_info < m_plan.end() && (m_layer_info-1!=m_plan.begin() || !m_adhesion ))) {
 
         // this is y of the center of previous sparse infill border
         float sparse_beginning_y = 0.f;
@@ -2031,11 +2050,16 @@ WipeTower::ToolChangeResult WipeTower2::finish_layer()
     WipeTower::box_coordinates fill_box(Vec2f(m_perimeter_width, m_layer_info->depth-(current_depth-m_perimeter_width)),
                              m_wipe_tower_width - 2 * m_perimeter_width, current_depth-m_perimeter_width);
 
+    bool toolchanges_on_layer = m_layer_info->toolchanges_depth() > WT_EPSILON;
 
+    if (circle_purge()) {
+        // Orca: Circle wall. Start on the left of the circle, level with its center.
+        writer.set_initial_position(Vec2f(2.f * m_perimeter_width, m_wipe_tower_depth / 2.f), m_wipe_tower_width, m_wipe_tower_depth,
+                                    m_internal_rotation);
+        finish_layer_circle_fill(writer, feedrate, first_layer);
+    } else {
     writer.set_initial_position((m_left_to_right ? fill_box.ru : fill_box.lu), // so there is never a diagonal travel
                                  m_wipe_tower_width, m_wipe_tower_depth, m_internal_rotation);
-
-    bool toolchanges_on_layer = m_layer_info->toolchanges_depth() > WT_EPSILON;
 
     // inner perimeter of the sparse section, if there is space for it:
     if (fill_box.ru.y() - fill_box.rd.y() > m_perimeter_width - WT_EPSILON)
@@ -2101,6 +2125,7 @@ WipeTower::ToolChangeResult WipeTower2::finish_layer()
         writer.append("; CP EMPTY GRID END\n"
                       ";------------------\n\n\n\n\n\n\n");
     }
+    } // ! circle_purge()
 
     const float spacing = m_perimeter_width - m_layer_height*float(1.-M_PI_4);
     feedrate = first_layer ? m_first_layer_speed * 60.f : std::min(m_wipe_tower_max_purge_speed * 60.f, m_perimeter_speed * 60.f);
@@ -2495,14 +2520,20 @@ void WipeTower2::generate(std::vector<std::vector<WipeTower::ToolChangeResult>> 
         combine_sparse_wipe_tower_plan(m_plan, m_filpar, m_first_layer_idx, m_current_tool);
 
 	plan_tower();
+    if (circle_purge()) {
+        // Orca: the circle sizes itself from the bands. The sparse fill is not credited against
+        // the purge (save_on_last_wipe()), so every toolchange purges its full volume.
+        plan_circle_tower();
+    } else {
 #if 1
     for (int i=0;i<5;++i) {
         save_on_last_wipe();
         plan_tower();
     }
 #endif
+    }
 
-    if (wipe_tower_wall_is_rib_like(WipeTowerWallType(m_wall_type))) {
+    if (wipe_tower_wall_is_rib_like(WipeTowerWallType(m_wall_type)) && ! circle_purge()) {
         // Rib (or Orca circle) wall: force a square tower like WipeTower::plan_tower_new(), ignoring the
         // configured prime_tower_width (the GUI greys it out in rib mode). The planned depths
         // already include the extra-spacing factors, so sqrt(depth * width) preserves the
@@ -2531,6 +2562,8 @@ void WipeTower2::generate(std::vector<std::vector<WipeTower::ToolChangeResult>> 
     m_rib_length = std::max(m_rib_length, diagonal);
     m_rib_length += m_extra_rib_length;
     m_rib_length = std::max(diagonal, m_rib_length); // a negative extra length must not shrink the ribs below the diagonal
+    if (circle_purge())
+        m_rib_length = m_wipe_tower_width; // Orca: the mesh is the circle itself, no flare
     m_rib_width  = std::min(m_rib_width, std::min(m_wipe_tower_depth, m_wipe_tower_width) /
                                              2.f); // Ensure that the rib wall of the wipetower are attached to the infill.
 
@@ -2620,6 +2653,242 @@ std::vector<std::pair<float, float>> WipeTower2::get_z_and_depth_pairs() const
 }
 
 
+// Orca: Circle wall (Type2). The tower is a cylinder of diameter D = m_wipe_tower_width =
+// m_wipe_tower_depth, centered on the tower box. Every toolchange gets a band of whole rows across
+// the circle, the bands stacked from m_circle_stack_start; a band holds rows until their chords
+// add up to the purge length. The circle grows until every layer's bands fit, and every layer
+// prints the full circle, so the tower is a straight cylinder.
+
+float WipeTower2::circle_tower_diameter(float purge_area, float perimeter_width, float min_diameter)
+{
+    // Rows run up to half a perimeter from the wall, and the bands lose a little to whole rows.
+    const float d = 2.f * std::sqrt(std::max(0.f, purge_area) * 1.15f / float(M_PI)) + 2.f * perimeter_width;
+    return std::max({d, min_diameter, 10.f * perimeter_width});
+}
+
+float WipeTower2::circle_half_chord(float y, float inset) const
+{
+    const float r  = m_wipe_tower_width / 2.f - inset;
+    const float dy = y - m_wipe_tower_depth / 2.f;
+    return r > 0.f && dy * dy < r * r ? std::sqrt(r * r - dy * dy) : 0.f;
+}
+
+bool WipeTower2::circle_ramming_band(size_t old_tool, float layer_height, float y0, float& depth, float& half_chord) const
+{
+    depth      = 0.f;
+    half_chord = 0.f;
+    if (! tool_ramming_enabled(old_tool))
+        return true;
+    // Same ramming length and row pitch as set_toolchange() and toolchange_Unload(); the ram runs
+    // between the box sides one perimeter inside the narrowest chord of its band.
+    const float length = volume_to_length((m_semm ? 0.25f : m_filpar[old_tool].multitool_ramming_time) *
+                                              std::accumulate(m_filpar[old_tool].ramming_speed.begin(), m_filpar[old_tool].ramming_speed.end(), 0.f),
+                                          m_perimeter_width * m_filpar[old_tool].ramming_line_width_multiplicator, layer_height);
+    const float y_step = m_perimeter_width * m_filpar[old_tool].ramming_line_width_multiplicator * m_filpar[old_tool].ramming_step_multiplicator *
+                         m_extra_spacing_ramming;
+    int rows = 1;
+    for (int iter = 0; iter < 1000; ++iter) {
+        depth      = rows * y_step;
+        half_chord = std::min(circle_half_chord(y0, 0.5f * m_perimeter_width), circle_half_chord(y0 + depth, 0.5f * m_perimeter_width));
+        const float width = 2.f * half_chord - 2.f * m_perimeter_width;
+        if (width < 2.f * m_perimeter_width)
+            return false;
+        const int needed = int(length / width) + 1;
+        if (needed <= rows)
+            return true;
+        rows = needed;
+    }
+    return false;
+}
+
+bool WipeTower2::layout_circle_layer(WipeTowerInfo& layer, bool first_layer)
+{
+    const float dy     = wipe_row_spacing(first_layer);
+    const float top    = m_wipe_tower_depth / 2.f + m_wipe_tower_width / 2.f - 0.5f * m_perimeter_width;
+    float       stacked = 0.f;
+    for (auto& tch : layer.tool_changes) {
+        const float y0 = m_circle_stack_start + stacked;
+        float ram_depth = 0.f, ram_half = 0.f;
+        if (! circle_ramming_band(tch.old_tool, layer.height, y0, ram_depth, ram_half))
+            return false;
+        // Rows of the wipe, as toolchange_Wipe_circle() prints them: each as long as its chord.
+        const float length = volume_to_length(tch.wipe_volume, m_perimeter_width, layer.height) / m_extra_flow;
+        float       done   = 0.f;
+        int         rows   = 0;
+        for (float y = y0 + ram_depth + 0.5f * dy; done < length || rows == 0; y += dy, ++rows) {
+            if (y > top)
+                return false;
+            done += 2.f * circle_half_chord(y, 0.5f * m_perimeter_width);
+        }
+        tch.ramming_depth   = ram_depth;
+        tch.first_wipe_line = 0.f;
+        tch.required_depth  = ram_depth + rows * dy;
+        stacked += tch.required_depth;
+    }
+    return true;
+}
+
+void WipeTower2::plan_circle_tower()
+{
+    // Like save_on_last_wipe(), never purge less than the filament's minimal purge.
+    bool  rams       = false;
+    float max_area   = 0.f;
+    for (auto& layer : m_plan) {
+        float area = 0.f;
+        for (auto& tch : layer.tool_changes) {
+            tch.wipe_volume = std::max(tch.wipe_volume, m_filpar[tch.new_tool].filament_minimal_purge_on_wipe_tower);
+            rams |= tool_ramming_enabled(tch.old_tool);
+            area += tch.required_depth * (m_wipe_tower_width - 3.f * m_perimeter_width);
+        }
+        max_area = std::max(max_area, area);
+    }
+
+    const float min_diameter = WipeTower::get_limit_depth_by_height(m_wipe_tower_height);
+    float       diameter     = align_ceil(circle_tower_diameter(max_area, m_perimeter_width, min_diameter), m_perimeter_width);
+    for (int iter = 0; iter < 2000; ++iter, diameter += m_perimeter_width) {
+        m_wipe_tower_width = m_wipe_tower_depth = diameter;
+        // A ram band needs a wide chord, so with ramming the bands start where the chord is as wide
+        // as the radius; the cap below them gets the sparse fill.
+        const float r = diameter / 2.f - 0.5f * m_perimeter_width;
+        m_circle_stack_start = rams ? diameter / 2.f - r * float(std::sqrt(3.) / 2.) : 0.5f * m_perimeter_width;
+        bool fits = true;
+        for (size_t idx = 0; idx < m_plan.size() && fits; ++idx)
+            fits = layout_circle_layer(m_plan[idx], idx == m_first_layer_idx);
+        if (fits)
+            break;
+    }
+    // Every layer prints the whole circle.
+    for (auto& layer : m_plan)
+        layer.depth = m_wipe_tower_depth - m_perimeter_width;
+    m_y_shift = 0.f;
+}
+
+void WipeTower2::toolchange_Wipe_circle(WipeTowerWriter2& writer, float y_first, int rows)
+{
+    writer.set_extrusion_flow(m_extrusion_flow * m_extra_flow).append("; CP TOOLCHANGE WIPE\n");
+    const float line_width = wipe_line_width();
+    writer.change_analyzer_line_width(line_width);
+    const float dy = wipe_row_spacing(is_first_layer());
+    // Same speeds as toolchange_Wipe().
+    const float target_speed = is_first_layer() || (m_num_tool_changes <= 1 && m_sparse_layers_skipped) ?
+                                   m_first_layer_speed * 60.f :
+                                   std::min(m_wipe_tower_max_purge_speed * 60.f, m_infill_speed * 60.f);
+    float       wipe_speed   = 0.33f * target_speed;
+    const float cx           = m_wipe_tower_width / 2.f;
+    const float inset        = 0.5f * m_perimeter_width;
+
+    float y    = y_first;
+    float half = circle_half_chord(y, inset);
+    m_left_to_right = std::abs(writer.x() - (cx - half)) <= std::abs(writer.x() - (cx + half));
+    writer.travel(m_left_to_right ? cx - half : cx + half, y);
+    for (int i = 0; i < rows; ++i) {
+        if (i != 0) {
+            if (wipe_speed < 0.34f * target_speed) wipe_speed = 0.375f * target_speed;
+            else if (wipe_speed < 0.377 * target_speed) wipe_speed = 0.458f * target_speed;
+            else if (wipe_speed < 0.46f * target_speed) wipe_speed = 0.875f * target_speed;
+            else wipe_speed = std::min(target_speed, wipe_speed + 50.f);
+            // Step to the next row along the circle's edge.
+            y += dy;
+            half = circle_half_chord(y, inset);
+            writer.extrude(m_left_to_right ? cx - half : cx + half, y, wipe_speed);
+        }
+        writer.extrude(m_left_to_right ? cx + half : cx - half, y, wipe_speed);
+        m_left_to_right = ! m_left_to_right;
+    }
+
+    // Wipe back along the last row.
+    writer.add_wipe_point(writer.x(), writer.y())
+          .add_wipe_point(writer.x() + (m_left_to_right ? 1.f : -1.f) * std::min(10.f, half), writer.y());
+
+    writer.set_extrusion_flow(m_extrusion_flow);
+    writer.change_analyzer_line_width(m_perimeter_width);
+}
+
+void WipeTower2::finish_layer_circle_fill(WipeTowerWriter2& writer, float feedrate, bool first_layer)
+{
+    const float pw = m_perimeter_width;
+    // The fill's perimeter runs one perimeter inside the wall, and one perimeter clear of the bands
+    // (the last row of a band is centered half a row below its end).
+    const Polygon inner = WipeTower::circle_section(m_wipe_tower_width, m_wipe_tower_depth, m_wipe_tower_width - 2.f * pw, false);
+    Polygons      regions{inner};
+    const float   bands = m_layer_info->toolchanges_depth();
+    if (bands > WT_EPSILON) {
+        const Polygon band = Polygon::new_scale({{-1., m_circle_stack_start - 0.5 * pw},
+                                                 {m_wipe_tower_width + 1., m_circle_stack_start - 0.5 * pw},
+                                                 {m_wipe_tower_width + 1., m_circle_stack_start + bands + 0.5 * pw},
+                                                 {-1., m_circle_stack_start + bands + 0.5 * pw}});
+        regions = diff(Polygons{inner}, Polygons{band});
+    }
+    regions.erase(std::remove_if(regions.begin(), regions.end(),
+                                 [pw](const Polygon& p) {
+                                     const BoundingBox bb = get_extents(p);
+                                     return unscaled(bb.max.y() - bb.min.y()) < 2.f * pw;
+                                 }),
+                  regions.end());
+    if (regions.empty())
+        return;
+
+    // Is there a soluble filament wiped/rammed at the next layer? If so, the infill should not be
+    // sparse (as finish_layer() decides).
+    bool solid_infill = m_layer_info + 1 != m_plan.end() &&
+                        std::any_of((m_layer_info + 1)->tool_changes.begin(), (m_layer_info + 1)->tool_changes.end(),
+                                    [this](const WipeTowerInfo::ToolChange& tch) {
+                                        return m_filpar[tch.new_tool].is_soluble || m_filpar[tch.old_tool].is_soluble;
+                                    });
+    solid_infill |= first_layer && m_adhesion;
+
+    auto extrude_loop = [&writer, feedrate](const Polygon& poly) {
+        const int start = poly.closest_point_index(Point::new_scale(writer.x(), writer.y()));
+        writer.travel(unscale(poly.points[start]).cast<float>());
+        for (size_t k = 1; k <= poly.points.size(); ++k)
+            writer.extrude(unscale(poly.points[(start + k) % poly.points.size()]).cast<float>(), feedrate);
+    };
+
+    writer.append(";--------------------\n"
+                  "; CP EMPTY GRID START\n")
+        .comment_with_value(" layer #", m_num_layer_changes + 1);
+    for (const Polygon& region : regions) {
+        extrude_loop(region);
+
+        // Infill lines across the region, ending on its perimeter: rows when solid, sparse columns
+        // otherwise.
+        const BoundingBoxf bb(unscale(get_extents(region).min), unscale(get_extents(region).max));
+        Polylines          lines;
+        if (solid_infill) {
+            const float sparse_factor = first_layer ? 1.f : 1.5f;
+            for (double y = bb.min.y() + pw; y < bb.max.y() - 0.5 * pw; y += pw * sparse_factor)
+                lines.emplace_back(Polyline::new_scale({Vec2d(bb.min.x() - 1., y), Vec2d(bb.max.x() + 1., y)}));
+        } else {
+            const double left  = bb.min.x() + 2. * pw;
+            const double right = bb.max.x() - 2. * pw;
+            if (right > left) {
+                const int    n  = 1 + int((right - left) / m_bridging);
+                const double dx = (right - left) / n;
+                for (int i = 0; i <= n; ++i)
+                    lines.emplace_back(Polyline::new_scale({Vec2d(left + dx * i, bb.min.y() - 1.), Vec2d(left + dx * i, bb.max.y() + 1.)}));
+            }
+        }
+        Polylines clipped = intersection_pl(lines, Polygons{region});
+        std::sort(clipped.begin(), clipped.end(), [solid_infill](const Polyline& a, const Polyline& b) {
+            const Point ca = a.first_point() + a.last_point(), cb = b.first_point() + b.last_point();
+            return solid_infill ? ca.y() < cb.y() : ca.x() < cb.x();
+        });
+        bool forward = true;
+        for (Polyline& line : clipped) {
+            if (line.points.size() < 2)
+                continue;
+            if (! forward)
+                line.reverse();
+            forward = ! forward;
+            writer.travel(unscale(line.first_point()).cast<float>());
+            for (size_t k = 1; k < line.points.size(); ++k)
+                writer.extrude(unscale(line.points[k]).cast<float>(), feedrate);
+        }
+    }
+    writer.append("; CP EMPTY GRID END\n"
+                  ";------------------\n\n\n\n\n\n\n");
+}
+
 Polygon WipeTower2::generate_rib_polygon(const WipeTower::box_coordinates& wt_box)
 {
 
@@ -2645,12 +2914,9 @@ Polygon WipeTower2::generate_rib_polygon(const WipeTower::box_coordinates& wt_bo
     poly.points.push_back(Point::new_scale(wt_box.ru));
     poly.points.push_back(Point::new_scale(wt_box.lu));
 
-    if (m_wall_type == (int)wtwCircle) {
-        // Orca: a circle through the rib ends, so it flares toward the bed just as the ribs do.
-        Polygon circle = WipeTower::circle_section(a, b, float(unscaled(line_1.length())));
-        circle.translate(-y_shift);
-        return union_({circle, poly}).front();
-    }
+    if (circle_purge())
+        // Orca: the purge rows fill the circle, which is the whole tower.
+        return WipeTower::circle_section(a, b, a, false);
 
     Polygon poly_1 = generate_rectange(line_1, diagonal_width);
     Polygon poly_2 = generate_rectange(line_2, diagonal_width);
@@ -2699,10 +2965,6 @@ Polygon WipeTower2::generate_support_rib_wall(WipeTowerWriter2&                 
         result_wall = construct_gap_for_skip_points(wall_polygon, layer_skip_points, m_wipe_tower_width, 2.5 * m_perimeter_width,
                                                    insert_skip_polygon);
     } else {
-        // Orca: the circle only touches the purge box at its corners, so the box gets its own wall
-        // as well, for the purge lines to end on.
-        if (circle_wall)
-            result_wall.push_back(to_polyline(generate_rectange_polygon(wt_box.ld, wt_box.ru)));
         result_wall.push_back(to_polyline(wall_polygon));
         insert_skip_polygon = wall_polygon;
     }

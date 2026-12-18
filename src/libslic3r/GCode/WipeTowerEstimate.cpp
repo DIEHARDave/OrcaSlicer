@@ -200,7 +200,12 @@ WipeTowerFootprint estimate_wipe_tower_footprint(const ConfigBase &config, WipeT
     // With nothing to purge, plan_tower_new sizes the tower for wrapping detection or the
     // stability minimum; WipeTower2 only knows the latter.
     const double idle_depth = (type1 && wrapping && !smooth_timelapse) ? WipeTower::get_wrapping_detection_depth() : min_depth;
-    if (rib_wall) {
+    if (circle_wall && ! type1) {
+        // Orca: the Type2 circle wall purges inside the circle, sized from the purge area.
+        const double area = volume > EPSILON ? volume / layer_height * extra_spacing : 0.;
+        const double side = WipeTower2::circle_tower_diameter(float(area), perimeter_width, float(min_depth));
+        footprint.width = footprint.depth = side;
+    } else if (rib_wall) {
         // Both planners square the tower to the purge area and extend the ribs, not the body,
         // below the stability minimum.
         double side;

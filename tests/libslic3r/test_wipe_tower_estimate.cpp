@@ -275,18 +275,33 @@ TEST_CASE("A rib wall squares the tower and caps the rib width", "[WipeTowerEsti
     CHECK_THAT(estimate(config, 2, 0.2, 5.).depth, WithinAbs(2.5 / std::sqrt(2.) + 5., 1e-5));
 }
 
-TEST_CASE("A circle wall squares the tower and is as wide as its circle", "[WipeTowerEstimate]") {
+TEST_CASE("A Type1 circle wall squares the tower and is as wide as its circle", "[WipeTowerEstimate]") {
     DynamicPrintConfig config = make_config("circle");
-    // sqrt(200 / 0.2) = 31.62 mm square; the circle runs through its corners, so the footprint is
-    // the diagonal, widened by the polygon's vertices sitting just outside the true circle.
-    const double body       = std::sqrt(1000.);
+    // The circle runs through the corners of the squared purge stack, so it is wider than the rib
+    // wall's body; the polygon's vertices sit just outside the true circle.
     const double vertex_out = 1. / std::cos(M_PI / WipeTower::CIRCLE_WALL_SEGMENTS);
-    WipeTowerFootprint fp = estimate(config, 3, 0.2, 5.);
-    CHECK_THAT(fp.depth, WithinAbs(body * std::sqrt(2.) * vertex_out, 1e-4));
+    const WipeTowerFootprint fp = estimate(config, 3, 0.2, 5., WipeTowerType::Type1);
     CHECK_THAT(fp.width, WithinAbs(fp.depth, 1e-9));
+    config.set_deserialize_strict("wipe_tower_wall_type", "rib");
+    const WipeTowerFootprint rib = estimate(config, 3, 0.2, 5., WipeTowerType::Type1);
+    CHECK(fp.depth > rib.depth);
     // The extra rib length widens the circle's diameter by its full length.
+    config.set_deserialize_strict("wipe_tower_wall_type", "circle");
     config.set_key_value("wipe_tower_extra_rib_length", new ConfigOptionFloat(6.));
-    CHECK_THAT(estimate(config, 3, 0.2, 5.).depth, WithinAbs((body * std::sqrt(2.) + 6.) * vertex_out, 1e-4));
+    CHECK_THAT(estimate(config, 3, 0.2, 5., WipeTowerType::Type1).depth, WithinAbs(fp.depth + 6. * vertex_out, 1e-3));
+}
+
+TEST_CASE("A Type2 circle wall is a circle holding the purge area", "[WipeTowerEstimate]") {
+    DynamicPrintConfig config = make_config("circle");
+    // Three filaments purge 2 x 100 mm3 a layer: 1000 mm2 of rows at 0.2 mm. The circle holds that
+    // area inside its wall, and the extra rib length does not flare it.
+    const double area = 200. / 0.2;
+    const WipeTowerFootprint fp = estimate(config, 3, 0.2, 5., WipeTowerType::Type2);
+    CHECK_THAT(fp.width, WithinAbs(fp.depth, 1e-9));
+    CHECK(fp.depth > 2. * std::sqrt(area / M_PI));
+    CHECK(fp.depth < 2. * std::sqrt(area / M_PI) * 1.2 + 2.);
+    config.set_key_value("wipe_tower_extra_rib_length", new ConfigOptionFloat(6.));
+    CHECK_THAT(estimate(config, 3, 0.2, 5., WipeTowerType::Type2).depth, WithinAbs(fp.depth, 1e-9));
 }
 
 TEST_CASE("A circle wall section holds the whole purge box", "[WipeTowerEstimate]") {

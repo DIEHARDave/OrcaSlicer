@@ -55,6 +55,10 @@ public:
     // Shared with the entry routing in GCode.cpp so the router and the tower agree.
     static bool use_gap_wall(const PrintConfig& config);
 
+    // Orca: diameter of a Circle wall tower whose purge rows cover purge_area mm2 per layer, as
+    // plan_circle_tower() first sizes it before growing it until every layer fits.
+    static float circle_tower_diameter(float purge_area, float perimeter_width, float min_diameter);
+
     // Whether the blocking toolchange temperature wait moves onto the wipe tower.
     // Shared with the defer flag in GCode.cpp append_tcr2 so the deferral and the
     // tower's tagged M109 can never disagree.
@@ -356,6 +360,16 @@ private:
     // entry, the gap and the wipe scrub all share one opening.
     Vec2f toolchange_entry_pos(float depth_traversed, float ramming_depth, bool first_layer) const
     {
+        if (m_wall_type == (int)wtwCircle) {
+            // Orca: Circle wall. The left end of the band's first ram row or first wipe row.
+            const float y0 = m_circle_stack_start + depth_traversed;
+            if (ramming_depth > 0.f) {
+                const float half = std::min(circle_half_chord(y0, 0.5f * m_perimeter_width), circle_half_chord(y0 + ramming_depth, 0.5f * m_perimeter_width));
+                return Vec2f(m_wipe_tower_width / 2.f - std::max(half, 2.f * m_perimeter_width) + m_perimeter_width, y0);
+            }
+            const float y = y0 + 0.5f * wipe_row_spacing(first_layer);
+            return Vec2f(m_wipe_tower_width / 2.f - circle_half_chord(y, 0.5f * m_perimeter_width), y);
+        }
         Vec2f pos(m_perimeter_width / 2.f, m_perimeter_width / 2.f + depth_traversed);
         if (!m_semm && m_use_gap_wall && ramming_depth > 0.f)
             pos.y() += wipe_start_offset_after_ram(ramming_depth, first_layer);
@@ -464,6 +478,22 @@ private:
     Polygon generate_rib_polygon(const WipeTower::box_coordinates& wt_box);
 
     void compute_wall_skip_points();
+
+    // Orca: Circle wall. The whole tower is a cylinder of diameter m_wipe_tower_width (equal to
+    // m_wipe_tower_depth); each toolchange purges a band of rows clipped to the circle, the bands
+    // stacked from m_circle_stack_start, and the rest of the circle gets the sparse fill.
+    bool  circle_purge() const { return m_wall_type == (int)wtwCircle; }
+    // Half the chord of the circle inset by inset from the wall, at tower-local y; 0 off the circle.
+    float circle_half_chord(float y, float inset) const;
+    // Re-plans every toolchange band for the circle and sizes the circle so every layer fits.
+    void  plan_circle_tower();
+    // Lays out one layer's bands in the current circle; false when they do not fit.
+    bool  layout_circle_layer(WipeTowerInfo& layer, bool first_layer);
+    // Ram band of a toolchange starting at y0: depth reserved and the narrowest half chord it ram in.
+    bool  circle_ramming_band(size_t old_tool, float layer_height, float y0, float& depth, float& half_chord) const;
+    void  toolchange_Wipe_circle(WipeTowerWriter2& writer, float y_first, int rows);
+    void  finish_layer_circle_fill(WipeTowerWriter2& writer, float feedrate, bool first_layer);
+    float m_circle_stack_start = 0.f;
 
     // Computes the depth reserved for a toolchange (shared by plan_toolchange() and the
     // rib-wall square-tower replanning in generate()).

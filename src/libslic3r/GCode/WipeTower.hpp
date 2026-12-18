@@ -58,15 +58,20 @@ public:
     static float get_wrapping_detection_depth();
     // Line width of the nozzle-change purge lines at this nozzle diameter.
     static float nozzle_change_perimeter_width(float nozzle_diameter);
-    static TriangleMesh                 its_make_rib_tower(float width, float depth, float height, float rib_length, float rib_width, bool fillet_wall, bool circle_wall = false);
+    // Orca: circle_wall picks the circle wall's shape, CircleWallShape; cwsNone keeps the ribs.
+    static TriangleMesh                 its_make_rib_tower(float width, float depth, float height, float rib_length, float rib_width, bool fillet_wall, int circle_wall = 0);
     static TriangleMesh                 its_make_rib_brim(const Polygon& brim, float layer_height);
-    static Polygon                      rib_section(float width, float depth, float rib_length, float rib_width, bool fillet_wall, bool circle_wall = false);
-    // Orca: circle wall. A circle centered on the width x depth purge box, of the given diameter but
-    // never smaller than the box diagonal, so the box always fits inside. The vertices sit slightly
-    // outside the true circle so the chords between them still clear the box corners. Always
+    static Polygon                      rib_section(float width, float depth, float rib_length, float rib_width, bool fillet_wall, int circle_wall = 0);
+    // Orca: circle wall. The Type1 tower keeps its square purge box and runs the circle around it,
+    // through the box corners (cwsAroundBox); the Type2 tower purges inside the circle, which is
+    // the whole tower (cwsInscribed).
+    enum CircleWallShape { cwsNone = 0, cwsAroundBox = 1, cwsInscribed = 2 };
+    // A circle centered on the width x depth box, of the given diameter. Around the box it is never
+    // smaller than the box diagonal, so the box always fits inside. The vertices sit slightly
+    // outside the true circle so the chords between them stay on or outside it. Always
     // CIRCLE_WALL_SEGMENTS points, so sections of different diameters can be lofted into a mesh.
     static constexpr int                CIRCLE_WALL_SEGMENTS = 96;
-    static Polygon                      circle_section(float width, float depth, float diameter);
+    static Polygon                      circle_section(float width, float depth, float diameter, bool around_box = true);
     // One filament's share of a Type1 tower layer, as plan_tower_new() reserves it.
     struct PurgeEstimate
     {
