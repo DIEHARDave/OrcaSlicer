@@ -1279,6 +1279,61 @@ TEST_CASE("A circle wall tower prints a round outer wall", "[WipeTower]")
     CHECK_THAT(bbox.size().x(), Catch::Matchers::WithinRel(bbox.size().y(), 0.05));
 }
 
+TEST_CASE("A Type 1 circle wall tower fills its first layer between the box and the circle", "[WipeTower]")
+{
+    // Two 20 mm cubes on filaments 1 and 2 change filament on every 0.2 mm layer.
+    // On the first layer the tower extrudes in the ring between the box and the circle, so the whole
+    // circle is a solid base for the box.
+    DynamicPrintConfig config = tower_estimate_config("circle");
+    config.set_deserialize_strict({ { "wipe_tower_type", "type1" },
+                                    { "wipe_tower_x",    "120" },
+                                    { "wipe_tower_y",    "120" } });
+    const std::vector<std::vector<ConfigBase::SetDeserializeItem>> overrides = { {}, { { "extruder", "2" } } };
+    Print print;
+    Model model;
+    init_print({ cube(20), cube(20) }, print, model, config, &overrides);
+    const std::string gcode = Slic3r::Test::gcode(print);
+    REQUIRE(print.has_wipe_tower());
+
+    BoundingBoxf footprint;
+    for (const Point &corner : print.first_layer_wipe_tower_corners())
+        footprint.merge(unscaled(corner));
+    std::map<double, std::vector<Vec2d>> points; // tower extrusion end points by z
+    bool        in_tower = false;
+    GCodeReader parser;
+    parser.apply_config(print.config());
+    parser.parse_buffer(gcode, [&](GCodeReader &self, const GCodeReader::GCodeLine &line) {
+        const std::string_view raw = line.raw();
+        if (raw.rfind(";TYPE:", 0) == 0 || raw.rfind("; FEATURE: ", 0) == 0)
+            in_tower = raw.find("Prime tower") != std::string_view::npos;
+        else if (in_tower && line.extruding(self))
+            if (const Vec2d pt(line.new_X(self), line.new_Y(self)); footprint.contains(pt))
+                points[std::round(self.z() * 100.) / 100.].emplace_back(pt);
+    });
+    REQUIRE(points.count(0.2) == 1);
+    REQUIRE(points.count(2.) == 1);
+
+    // At z = 2 mm the tower is the circle wall around the box; the moves well inside the circle are
+    // the box's purge and wall, so they give the box's extent.
+    BoundingBoxf circle;
+    for (const Vec2d &pt : points[2.])
+        circle.merge(pt);
+    const Vec2d  center = circle.center();
+    const double radius = circle.size().x() / 2.;
+    Vec2d        box_half(0., 0.);
+    for (const Vec2d &pt : points[2.])
+        if ((pt - center).norm() < 0.9 * radius)
+            box_half = box_half.cwiseMax((pt - center).cwiseAbs());
+    // First-layer moves more than 1 mm outside the box and well inside the circle wall.
+    const auto in_ring = std::count_if(points[0.2].begin(), points[0.2].end(), [&](const Vec2d &pt) {
+        const Vec2d d = (pt - center).cwiseAbs();
+        return (d.x() > box_half.x() + 1. || d.y() > box_half.y() + 1.) && (pt - center).norm() < 0.9 * radius;
+    });
+    INFO("circle radius " << radius << ", box half size " << box_half.transpose());
+    CHECK(box_half.x() > 1.);
+    CHECK(in_ring > 20);
+}
+
 TEST_CASE("A Type 2 circle wall tower purges inside the circle", "[WipeTower]")
 {
     // Two 20 mm cubes on filaments 1 and 2 change filament on every 0.2 mm layer. Every tower move

@@ -5416,6 +5416,18 @@ Polygon WipeTower::generate_support_wall_new(WipeTowerWriter &writer, const box_
             result_wall.push_back(to_polyline(generate_rectange_polygon(wt_box.ld, wt_box.ru)));
         result_wall.push_back(to_polyline(wall_polygon));
         insert_skip_polygon = wall_polygon;
+        if (m_use_circle_wall && rib_wall && first_layer) {
+            // Orca: fill the first layer between the purge box and the circle, so the whole circle is one
+            // solid base and the box stands on it, tied to the circle's footprint instead of only its corners.
+            const float   spacing = m_perimeter_width - m_layer_height * float(1. - M_PI_4);
+            const coord_t half_w  = scaled(m_perimeter_width / 2.f);
+            ExPolygons    ring    = diff_ex(offset(wall_polygon, -half_w),
+                                            offset(generate_rectange_polygon(wt_box.ld, wt_box.ru), half_w));
+            for (ExPolygons loops = offset_ex(ring, -scaled(spacing / 2.f)); !loops.empty(); loops = offset_ex(loops, -scaled(spacing)))
+                for (const ExPolygon &loop : loops)
+                    for (const Polygon &p : to_polygons(loop))
+                        result_wall.push_back(to_polyline(p));
+        }
     }
     writer.generate_path(result_wall, feedrate, retract_length, retract_speed,m_used_fillet);
     if (m_cur_layer_id == 0) {
