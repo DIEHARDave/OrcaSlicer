@@ -48,7 +48,8 @@ public:
 	// WipeTower height to minimum depth map
 	static const std::map<float, float> min_depth_per_height;
     static float get_limit_depth_by_height(float max_height);
-    static float get_auto_brim_by_height(float max_height);
+    // Orca: a Type1 circle tower stands on a wide circle, so its auto brim is capped at CIRCLE_WALL_AUTO_BRIM.
+    static float get_auto_brim_by_height(float max_height, bool circle_wall = false);
     // Both generators lay the brim in whole loops one line spacing apart, so the printed width
     // differs from the configured one. WipeTower reports it with half a spacing of line width
     // added, WipeTower2 reports the loops alone; an estimate has to round like the generator
@@ -63,15 +64,26 @@ public:
     static TriangleMesh                 its_make_rib_brim(const Polygon& brim, float layer_height);
     static Polygon                      rib_section(float width, float depth, float rib_length, float rib_width, bool fillet_wall, int circle_wall = 0);
     // Orca: circle wall. The Type1 tower keeps its square purge box and runs the circle around it,
-    // through the box corners (cwsAroundBox); the Type2 tower purges inside the circle, which is
+    // just clear of the box corners (cwsAroundBox); the Type2 tower purges inside the circle, which is
     // the whole tower (cwsInscribed).
     enum CircleWallShape { cwsNone = 0, cwsAroundBox = 1, cwsInscribed = 2 };
     // A circle centered on the width x depth box, of the given diameter. Around the box it is never
-    // smaller than the box diagonal, so the box always fits inside. The vertices sit slightly
-    // outside the true circle so the chords between them stay on or outside it. Always
-    // CIRCLE_WALL_SEGMENTS points, so sections of different diameters can be lofted into a mesh.
+    // smaller than the box diagonal and stands CIRCLE_WALL_GAP off the box corners, so the box is
+    // free inside it. The vertices sit slightly outside the true circle so the chords between them
+    // stay on or outside it. Always CIRCLE_WALL_SEGMENTS points, so sections of different diameters
+    // can be lofted into a mesh.
     static constexpr int                CIRCLE_WALL_SEGMENTS = 96;
+    // Orca: the Type1 circle stands this far (between line centers) off the box corners, and every
+    // CIRCLE_WALL_TIE_STEP of height two layers tie each corner to it with a single line, loosely, so
+    // a falling box snaps the ties instead of pulling the circle over.
+    static constexpr float              CIRCLE_WALL_GAP       = 2.f;
+    static constexpr float              CIRCLE_WALL_TIE_STEP  = 15.f;
+    static constexpr int                CIRCLE_WALL_TIE_LAYERS = 2;
+    static constexpr float              CIRCLE_WALL_AUTO_BRIM = 3.f;
     static Polygon                      circle_section(float width, float depth, float diameter, bool around_box = true);
+    // Orca: the polygon with its points rotated so it starts at the point farthest round toward the
+    // layer's circle seam, a golden angle further on every layer, so the seams spread over the wall.
+    static Polygon                      start_at_circle_seam(Polygon polygon, size_t layer_id);
     // One filament's share of a Type1 tower layer, as plan_tower_new() reserves it.
     struct PurgeEstimate
     {
@@ -266,6 +278,14 @@ public:
     Polygon generate_support_wall_new(WipeTowerWriter &writer, const box_coordinates &wt_box, double feedrate, bool first_layer,bool rib_wall, bool extrude_perimeter, bool skip_points);
 
     Polygon generate_rib_polygon(const box_coordinates &wt_box);
+    // Orca: whether this layer is one of the CIRCLE_WALL_TIE_LAYERS that start at each multiple of
+    // CIRCLE_WALL_TIE_STEP above the bed, where a circle wall ties its box to the circle.
+    bool is_circle_tie_layer() const
+    {
+        const float eps  = 0.01f;
+        const float into = std::fmod(m_z_pos + eps, CIRCLE_WALL_TIE_STEP) - eps;
+        return m_z_pos + eps >= CIRCLE_WALL_TIE_STEP && into < CIRCLE_WALL_TIE_LAYERS * m_layer_height - eps;
+    }
     float get_depth() const { return m_wipe_tower_depth; }
     float get_brim_width() const { return m_wipe_tower_brim_width_real; }
     BoundingBoxf get_bbx() const {

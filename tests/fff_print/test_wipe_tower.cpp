@@ -34,6 +34,7 @@
 #include "libslic3r/GCodeReader.hpp"
 #include "libslic3r/GCode/ToolOrdering.hpp"
 #include "libslic3r/GCode/WipeTower.hpp"
+#include "libslic3r/Line.hpp"
 #include "libslic3r/LocalesUtils.hpp"
 #include "libslic3r/ModelArrange.hpp"
 #include "libslic3r/PrintConfig.hpp"
@@ -1279,15 +1280,211 @@ TEST_CASE("A circle wall tower prints a round outer wall", "[WipeTower]")
     CHECK_THAT(bbox.size().x(), Catch::Matchers::WithinRel(bbox.size().y(), 0.05));
 }
 
-TEST_CASE("A Type 1 circle wall tower fills its first layer between the box and the circle", "[WipeTower]")
+TEST_CASE("A Type 1 circle wall tower stands clear of its box and ties to it only every tie step", "[WipeTower]")
 {
-    // Two 20 mm cubes on filaments 1 and 2 change filament on every 0.2 mm layer.
-    // On the first layer the tower extrudes in the ring between the box and the circle, so the whole
-    // circle is a solid base for the box.
+    // Two 20 mm cubes on filaments 1 and 2 change filament on every 0.2 mm layer, so the tower is
+    // 20 mm tall and passes one tie step, at 15 mm.
+    DynamicPrintConfig config = tower_estimate_config("circle");
+    config.set_deserialize_strict({ { "wipe_tower_type",             "type1" },
+                                    { "wipe_tower_x",                "120"   },
+                                    { "wipe_tower_y",                "120"   },
+                                    { "wipe_tower_extra_rib_length", "10"    } });
+    const std::vector<std::vector<ConfigBase::SetDeserializeItem>> overrides = { {}, { { "extruder", "2" } } };
+    Print print;
+    Model model;
+    init_print({ cube(20), cube(20) }, print, model, config, &overrides);
+    const std::string gcode = Slic3r::Test::gcode(print);
+    REQUIRE(print.has_wipe_tower());
+
+    // Tower extrusions per layer, as moves from the point before to the point after.
+    std::map<long, std::vector<std::pair<Vec2d, Vec2d>>> moves; // keyed by z in 0.01 mm
+    bool        in_tower = false;
+    GCodeReader parser;
+    parser.apply_config(print.config());
+    parser.parse_buffer(gcode, [&](GCodeReader &self, const GCodeReader::GCodeLine &line) {
+        const std::string_view raw = line.raw();
+        if (raw.rfind(";TYPE:", 0) == 0 || raw.rfind("; FEATURE: ", 0) == 0)
+            in_tower = raw.find("Prime tower") != std::string_view::npos;
+        else if (in_tower && line.extruding(self) && line.dist_XY(self) > 0.f)
+            moves[std::lround(self.z() * 100.)].emplace_back(Vec2d(self.x(), self.y()), Vec2d(line.new_X(self), line.new_Y(self)));
+    });
+    REQUIRE(moves.size() > 50);
+
+    // A layer's circle radius and box half-diagonal, measured from the circle's center.
+    struct Shape { double radius = 0.; double box = 0.; size_t ties = 0; };
+    auto shape_of = [](const std::vector<std::pair<Vec2d, Vec2d>> &layer) {
+        BoundingBoxf bbox;
+        for (const auto &[from, to] : layer)
+            bbox.merge(to);
+        const Vec2d center = bbox.center();
+        Shape       s;
+        for (const auto &[from, to] : layer)
+            s.radius = std::max(s.radius, (to - center).norm());
+        for (const auto &[from, to] : layer)
+            if ((to - center).norm() < s.radius - 1.)
+                s.box = std::max(s.box, (to - center).norm());
+        // A tie runs from a box corner straight out to the circle.
+        for (const auto &[from, to] : layer)
+            if ((from - center).norm() < s.box + 0.2 && (to - center).norm() > s.radius - 0.2)
+                ++s.ties;
+        return s;
+    };
+
+    const Shape low  = shape_of(moves.lower_bound(300)->second);  // z = 3 mm
+    const Shape high = shape_of(moves.lower_bound(1900)->second); // z = 19 mm
+    INFO("circle radius " << low.radius << " at 3 mm, " << high.radius << " at 19 mm; box " << low.box);
+    // It does not flare: the extra rib length does not widen it toward the bed.
+    CHECK_THAT(low.radius, Catch::Matchers::WithinAbs(high.radius, 0.05));
+    // It clears the box corners by the gap, between line centers.
+    CHECK_THAT(low.radius - low.box, Catch::Matchers::WithinAbs(double(WipeTower::CIRCLE_WALL_GAP), 0.25));
+
+    // Ties are on the first two layers from 15 mm, one from each corner, and nowhere else above the first layer.
+    std::vector<long> tie_layers;
+    for (auto it = std::next(moves.begin()); it != moves.end(); ++it)
+        if (const Shape s = shape_of(it->second); s.ties > 0) {
+            tie_layers.push_back(it->first);
+            CHECK(s.ties == 4);
+        }
+    REQUIRE(tie_layers.size() == size_t(WipeTower::CIRCLE_WALL_TIE_LAYERS));
+    for (long z : tie_layers) {
+        CHECK(z >= 1500);
+        CHECK(z < 1500 + long(WipeTower::CIRCLE_WALL_TIE_LAYERS) * 20);
+    }
+}
+
+TEST_CASE("A circle wall tower spreads its seams round the circle", "[WipeTower]")
+{
+    // Two 20 mm cubes on filaments 1 and 2 change filament on every 0.2 mm layer, so the tower has
+    // about 100 layers, each with one circle. The seam is where a layer's circle starts.
+    const std::string tower_type = GENERATE("type1", "type2");
+    DynamicPrintConfig config = tower_estimate_config("circle");
+    config.set_deserialize_strict({ { "wipe_tower_type", tower_type },
+                                    { "wipe_tower_x",    "120"   },
+                                    { "wipe_tower_y",    "120"   } });
+    const std::vector<std::vector<ConfigBase::SetDeserializeItem>> overrides = { {}, { { "extruder", "2" } } };
+    Print print;
+    Model model;
+    init_print({ cube(20), cube(20) }, print, model, config, &overrides);
+    const std::string gcode = Slic3r::Test::gcode(print);
+    REQUIRE(print.has_wipe_tower());
+
+    std::map<long, std::vector<std::pair<Vec2d, Vec2d>>> moves; // tower extrusions keyed by z in 0.01 mm
+    bool        in_tower = false;
+    GCodeReader parser;
+    parser.apply_config(print.config());
+    parser.parse_buffer(gcode, [&](GCodeReader &self, const GCodeReader::GCodeLine &line) {
+        const std::string_view raw = line.raw();
+        if (raw.rfind(";TYPE:", 0) == 0 || raw.rfind("; FEATURE: ", 0) == 0)
+            in_tower = raw.find("Prime tower") != std::string_view::npos;
+        else if (in_tower && line.extruding(self) && line.dist_XY(self) > 0.f)
+            moves[std::lround(self.z() * 100.)].emplace_back(Vec2d(self.x(), self.y()), Vec2d(line.new_X(self), line.new_Y(self)));
+    });
+
+    // The angle, from the circle's center, of the first move that runs along the circle on each layer
+    // above the first.
+    std::vector<double> seams;
+    for (auto it = std::next(moves.begin()); it != moves.end(); ++it) {
+        BoundingBoxf bbox;
+        for (const auto &[from, to] : it->second)
+            bbox.merge(to);
+        const Vec2d  center = bbox.center();
+        const double radius = bbox.size().x() / 2.;
+        for (const auto &[from, to] : it->second)
+            // Type 2's purge rows end a line width inside the circle, so the band is narrower than that.
+            if (std::abs((from - center).norm() - radius) < 0.25 && std::abs((to - center).norm() - radius) < 0.25) {
+                seams.push_back(std::atan2(from.y() - center.y(), from.x() - center.x()));
+                break;
+            }
+    }
+    INFO("tower type " << tower_type);
+    REQUIRE(seams.size() > 50);
+
+    // No 30 degree sector holds more than a fifth of the seams; stacked seams would put them all in one.
+    std::map<int, size_t> sectors;
+    for (double a : seams)
+        ++sectors[int(std::floor((a + M_PI) / (M_PI / 6.)))];
+    for (const auto &[sector, count] : sectors) {
+        INFO("sector " << sector * 30 << " degrees holds " << count << " of " << seams.size() << " seams");
+        CHECK(count * 5 <= seams.size());
+    }
+    // And the seams of neighboring layers are well apart.
+    size_t             close = 0;
+    std::ostringstream close_pairs;
+    for (size_t i = 1; i < seams.size(); ++i) {
+        const double d = std::abs(std::remainder(seams[i] - seams[i - 1], 2. * M_PI));
+        if (d < M_PI / 6.) {
+            ++close;
+            close_pairs << " layers " << i << "-" << i + 1 << ": " << std::lround(seams[i - 1] * 180. / M_PI) << " and "
+                        << std::lround(seams[i] * 180. / M_PI) << " degrees;";
+        }
+    }
+    std::ostringstream first_seams;
+    for (size_t i = 0; i < std::min<size_t>(12, seams.size()); ++i)
+        first_seams << " " << std::lround(seams[i] * 180. / M_PI);
+    INFO("first seams:" << first_seams.str());
+    INFO("seams close to the layer below:" << close_pairs.str());
+    CHECK(close == 0);
+}
+
+TEST_CASE("A Type 1 circle wall tower caps its auto brim", "[WipeTower]")
+{
+    // The auto brim grows with the tower's height up to 8 mm; a circle stands on a wide base, so it
+    // stops at CIRCLE_WALL_AUTO_BRIM. Below that the two agree.
+    CHECK_THAT(WipeTower::get_auto_brim_by_height(150.f, false), Catch::Matchers::WithinAbs(8., 1e-6));
+    CHECK_THAT(WipeTower::get_auto_brim_by_height(150.f, true), Catch::Matchers::WithinAbs(double(WipeTower::CIRCLE_WALL_AUTO_BRIM), 1e-6));
+    CHECK_THAT(WipeTower::get_auto_brim_by_height(20.f, true), Catch::Matchers::WithinAbs(WipeTower::get_auto_brim_by_height(20.f, false), 1e-6));
+}
+
+TEST_CASE("A Type 1 circle wall tower crosses between its box and circle at travel speed", "[WipeTower][Regression]")
+{
+    // The box and the circle are separate walls, so each layer hops across the open gap between them.
+    // A hop at the 10 mm/s used for a rib wall's short gaps oozes a string across that gap.
     DynamicPrintConfig config = tower_estimate_config("circle");
     config.set_deserialize_strict({ { "wipe_tower_type", "type1" },
-                                    { "wipe_tower_x",    "120" },
-                                    { "wipe_tower_y",    "120" } });
+                                    { "wipe_tower_x",    "120"   },
+                                    { "wipe_tower_y",    "120"   },
+                                    { "travel_speed",    "200"   } });
+    const std::vector<std::vector<ConfigBase::SetDeserializeItem>> overrides = { {}, { { "extruder", "2" } } };
+    Print print;
+    Model model;
+    init_print({ cube(20), cube(20) }, print, model, config, &overrides);
+    const std::string gcode = Slic3r::Test::gcode(print);
+    REQUIRE(print.has_wipe_tower());
+
+    // Travels of more than 3 mm inside the tower's G-code, at the feedrate each one runs at.
+    size_t      long_hops = 0;
+    size_t      slow_hops = 0;
+    std::string first_slow;
+    bool        in_tower  = false;
+    GCodeReader parser;
+    parser.apply_config(print.config());
+    parser.parse_buffer(gcode, [&](GCodeReader &self, const GCodeReader::GCodeLine &line) {
+        const std::string_view raw = line.raw();
+        if (raw.rfind(";TYPE:", 0) == 0 || raw.rfind("; FEATURE: ", 0) == 0)
+            in_tower = raw.find("Prime tower") != std::string_view::npos;
+        if (!in_tower || line.extruding(self) || !(line.has_x() || line.has_y()) || line.dist_XY(self) <= 3.f)
+            return;
+        ++long_hops;
+        const float feedrate = line.has_f() ? line.f() : self.f();
+        if (feedrate <= 600.f && slow_hops++ == 0)
+            first_slow = std::string(raw);
+    });
+    INFO("first slow hop: " << first_slow);
+    REQUIRE(long_hops > 0);
+    CHECK(slow_hops == 0);
+}
+
+TEST_CASE("A Type 1 circle wall tower ties its box to the circle with corner ribs on the first layer", "[WipeTower]")
+{
+    // Two 20 mm cubes on filaments 1 and 2 change filament on every 0.2 mm layer. A 10 mm extra rib
+    // length flares the circle, leaving a wide gap between it and the box at the bottom. On the first
+    // layer the box has a brim, the circle has one on its inside, and ribs from the box's corners join
+    // them; the gap in the middle of each side of the box stays empty.
+    DynamicPrintConfig config = tower_estimate_config("circle");
+    config.set_deserialize_strict({ { "wipe_tower_type",             "type1" },
+                                    { "wipe_tower_extra_rib_length", "10" },
+                                    { "wipe_tower_x",                "120" },
+                                    { "wipe_tower_y",                "120" } });
     const std::vector<std::vector<ConfigBase::SetDeserializeItem>> overrides = { {}, { { "extruder", "2" } } };
     Print print;
     Model model;
@@ -1298,7 +1495,7 @@ TEST_CASE("A Type 1 circle wall tower fills its first layer between the box and 
     BoundingBoxf footprint;
     for (const Point &corner : print.first_layer_wipe_tower_corners())
         footprint.merge(unscaled(corner));
-    std::map<double, std::vector<Vec2d>> points; // tower extrusion end points by z
+    std::map<double, std::vector<Linef>> moves; // tower extrusions by z
     bool        in_tower = false;
     GCodeReader parser;
     parser.apply_config(print.config());
@@ -1308,30 +1505,47 @@ TEST_CASE("A Type 1 circle wall tower fills its first layer between the box and 
             in_tower = raw.find("Prime tower") != std::string_view::npos;
         else if (in_tower && line.extruding(self))
             if (const Vec2d pt(line.new_X(self), line.new_Y(self)); footprint.contains(pt))
-                points[std::round(self.z() * 100.) / 100.].emplace_back(pt);
+                moves[std::round(self.z() * 100.) / 100.].emplace_back(Vec2d(self.x(), self.y()), pt);
     });
-    REQUIRE(points.count(0.2) == 1);
-    REQUIRE(points.count(2.) == 1);
+    REQUIRE(moves.count(0.2) == 1);
+    REQUIRE(moves.count(2.) == 1);
 
     // At z = 2 mm the tower is the circle wall around the box; the moves well inside the circle are
     // the box's purge and wall, so they give the box's extent.
     BoundingBoxf circle;
-    for (const Vec2d &pt : points[2.])
-        circle.merge(pt);
+    for (const Linef &l : moves[2.])
+        circle.merge(l.b);
     const Vec2d  center = circle.center();
     const double radius = circle.size().x() / 2.;
     Vec2d        box_half(0., 0.);
-    for (const Vec2d &pt : points[2.])
-        if ((pt - center).norm() < 0.9 * radius)
-            box_half = box_half.cwiseMax((pt - center).cwiseAbs());
-    // First-layer moves more than 1 mm outside the box and well inside the circle wall.
-    const auto in_ring = std::count_if(points[0.2].begin(), points[0.2].end(), [&](const Vec2d &pt) {
-        const Vec2d d = (pt - center).cwiseAbs();
-        return (d.x() > box_half.x() + 1. || d.y() > box_half.y() + 1.) && (pt - center).norm() < 0.9 * radius;
-    });
+    for (const Linef &l : moves[2.])
+        if ((l.b - center).norm() < 0.9 * radius)
+            box_half = box_half.cwiseMax((l.b - center).cwiseAbs());
     INFO("circle radius " << radius << ", box half size " << box_half.transpose());
-    CHECK(box_half.x() > 1.);
-    CHECK(in_ring > 20);
+    REQUIRE(box_half.x() > 1.);
+    REQUIRE(box_half.y() > 1.);
+
+    auto nearest = [&](const Vec2d &probe) {
+        double best = std::numeric_limits<double>::max();
+        for (const Linef &l : moves[0.2])
+            best = std::min(best, line_alg::distance_to(l, probe));
+        return best;
+    };
+    // Along each diagonal, halfway from the box's corner to the circle, a rib is printed.
+    const double corner_dist = box_half.norm();
+    for (const Vec2d &dir : std::vector<Vec2d>{ { box_half.x(), box_half.y() }, { -box_half.x(), box_half.y() },
+                                                { -box_half.x(), -box_half.y() }, { box_half.x(), -box_half.y() } }) {
+        const Vec2d probe = center + dir.normalized() * (corner_dist + radius) / 2.;
+        INFO("rib probe " << probe.transpose());
+        CHECK(nearest(probe) < 0.5);
+    }
+    // Halfway between the middle of each side and the circle, nothing is printed.
+    for (const Vec2d &offset : std::vector<Vec2d>{ { 0., (box_half.y() + radius) / 2. }, { 0., -(box_half.y() + radius) / 2. },
+                                                   { (box_half.x() + radius) / 2., 0. }, { -(box_half.x() + radius) / 2., 0. } }) {
+        const Vec2d probe = center + offset;
+        INFO("gap probe " << probe.transpose());
+        CHECK(nearest(probe) > 0.5);
+    }
 }
 
 TEST_CASE("A Type 2 circle wall tower purges inside the circle", "[WipeTower]")

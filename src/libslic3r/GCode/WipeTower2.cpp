@@ -861,7 +861,10 @@ public:
         return extrude_arc_explicit(arc, f, false, limit_flow);
     }
 
-    void              generate_path(Polylines& pls, float feedrate, float retract_length, float retract_speed, bool used_fillet)
+    // Orca: start_at_first starts at the first polyline's start instead of the point nearest the
+    // head, so a caller can place the seam; the travel there is retracted, at travel_feedrate.
+    void              generate_path(Polylines& pls, float feedrate, float retract_length, float retract_speed, bool used_fillet,
+                                    bool start_at_first = false, float travel_feedrate = 600.f)
     {
         auto get_closet_idx = [this](std::vector<Segment>& corners) -> int {
             Vec2f anchor{this->m_current_pos.x(), this->m_current_pos.y()};
@@ -910,9 +913,14 @@ public:
             }
         }
 
-        int index_of_closest = get_closet_idx(segments);
+        int index_of_closest = start_at_first ? 0 : get_closet_idx(segments);
         int i                = index_of_closest;
-        travel(segments[i].start); // travel to the closest points
+        if (start_at_first && (segments[i].start - Vec2f(m_current_pos.x(), m_current_pos.y())).norm() > EPSILON) {
+            retract(retract_length, retract_speed);
+            travel(segments[i].start, travel_feedrate);
+            retract(-retract_length, retract_speed);
+        } else
+            travel(segments[i].start); // travel to the closest points
         segments[i].is_arc ? extrude_arc(segments[i].arcsegment, feedrate) : extrude(segments[i].end, feedrate);
         do {
             i = (i + 1) % segments.size();
@@ -2965,10 +2973,15 @@ Polygon WipeTower2::generate_support_rib_wall(WipeTowerWriter2&                 
         result_wall = construct_gap_for_skip_points(wall_polygon, layer_skip_points, m_wipe_tower_width, 2.5 * m_perimeter_width,
                                                    insert_skip_polygon);
     } else {
-        result_wall.push_back(to_polyline(wall_polygon));
+        // Orca: the circle starts a golden angle further round on every layer, so its seams spread
+        // over the whole wall instead of stacking into one ridge and one weak line.
+        result_wall.push_back(to_polyline(circle_wall ? WipeTower::start_at_circle_seam(wall_polygon, size_t(m_layer_info - m_plan.begin())) :
+                                                        wall_polygon));
         insert_skip_polygon = wall_polygon;
     }
-    writer.generate_path(result_wall, feedrate, retract_length, retract_speed, m_used_fillet);
+    const bool circle_seam = circle_wall && !m_use_gap_wall;
+    writer.generate_path(result_wall, feedrate, retract_length, retract_speed, m_used_fillet, circle_seam,
+                         circle_seam ? m_travel_speed * 60.f : 600.f);
     // Tower-local shift that puts the rib wall's protruding first-layer min corner at the
     // configured tower position, like WipeTower::generate_support_wall_new(). Measured on
     // the un-gapped outline so a wall gap cannot shift the tower.
