@@ -1820,7 +1820,7 @@ void WipeTower2::toolchange_Change(
             }
         }
         if (is_first_layer()) {
-            const float brim = m_wipe_tower_brim_width < 0.f ? WipeTower::get_auto_brim_by_height(m_wipe_tower_height) :
+            const float brim = m_wipe_tower_brim_width < 0.f ? WipeTower::get_auto_brim_by_height(m_wipe_tower_height, circle_purge()) :
                                                                m_wipe_tower_brim_width;
             min_x -= brim;
             max_x += brim;
@@ -2155,7 +2155,7 @@ WipeTower::ToolChangeResult WipeTower2::finish_layer()
         writer.append("; WIPE_TOWER_BRIM_START\n");
             float brim_width = m_wipe_tower_brim_width;
         if (brim_width < 0.f)
-            brim_width = WipeTower::get_auto_brim_by_height(m_wipe_tower_height);
+            brim_width = WipeTower::get_auto_brim_by_height(m_wipe_tower_height, circle_purge());
 
         size_t loops_num = (brim_width + spacing / 2.f) / spacing;
         

@@ -7095,16 +7095,14 @@ GLCanvas3D::WipeTowerInfo GLCanvas3D::get_wipe_tower_info(int plate_idx) const
             float wt_brim_width = preset.config.opt_float("prime_tower_brim_width");
 
             const BoundingBoxf3& bb = vol->bounding_box();
-            // Orca: a Type1 circle tower caps its auto brim, as plan_tower_new() does.
-            bool circle_type1 = false;
-            if (preset.config.opt_enum<WipeTowerWallType>("wipe_tower_wall_type") == WipeTowerWallType::wtwCircle)
-                circle_type1 = resolve_wipe_tower_type(wxGetApp().preset_bundle->full_config()) == WipeTowerType::Type1;
-            if (wt_brim_width < 0) wt_brim_width = WipeTower::get_auto_brim_by_height((float)bb.max.z(), circle_type1);
+            // Orca: a circle tower caps its auto brim, as both tower generators do.
+            const bool circle_wall = preset.config.opt_enum<WipeTowerWallType>("wipe_tower_wall_type") == WipeTowerWallType::wtwCircle;
+            if (wt_brim_width < 0) wt_brim_width = WipeTower::get_auto_brim_by_height((float)bb.max.z(), circle_wall);
             wti.m_bb = BoundingBoxf{to_2d(bb.min), to_2d(bb.max)};
             wti.m_bb.offset(wt_brim_width);
 
             float brim_width = wxGetApp().preset_bundle->prints.get_edited_preset().config.opt_float("prime_tower_brim_width");
-            if (brim_width < 0) brim_width = WipeTower::get_auto_brim_by_height((float) bb.max.z(), circle_type1);
+            if (brim_width < 0) brim_width = WipeTower::get_auto_brim_by_height((float) bb.max.z(), circle_wall);
             wti.m_bb.offset((brim_width));
 
             // BBS: the wipe tower pos might be outside bed

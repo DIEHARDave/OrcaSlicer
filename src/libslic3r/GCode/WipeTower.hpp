@@ -48,7 +48,7 @@ public:
 	// WipeTower height to minimum depth map
 	static const std::map<float, float> min_depth_per_height;
     static float get_limit_depth_by_height(float max_height);
-    // Orca: a Type1 circle tower stands on a wide circle, so its auto brim is capped at CIRCLE_WALL_AUTO_BRIM.
+    // Orca: a circle tower stands on a wide circle, so its auto brim is capped at CIRCLE_WALL_AUTO_BRIM.
     static float get_auto_brim_by_height(float max_height, bool circle_wall = false);
     // Both generators lay the brim in whole loops one line spacing apart, so the printed width
     // differs from the configured one. WipeTower reports it with half a spacing of line width

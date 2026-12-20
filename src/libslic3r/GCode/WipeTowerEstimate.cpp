@@ -238,7 +238,7 @@ WipeTowerFootprint estimate_wipe_tower_footprint(const ConfigBase &config, WipeT
 
     footprint.brim_width = opt_float("prime_tower_brim_width");
     if (footprint.brim_width < 0)
-        footprint.brim_width = WipeTower::get_auto_brim_by_height(float(max_object_height), circle_wall && type1);
+        footprint.brim_width = WipeTower::get_auto_brim_by_height(float(max_object_height), circle_wall);
     footprint.brim_width = WipeTower::estimate_brim_real_width(float(footprint.brim_width), float(nozzle_diameter), float(first_layer_height > EPSILON ? first_layer_height : layer_height), !type1);
     return footprint;
 }

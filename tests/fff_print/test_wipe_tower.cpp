@@ -1426,7 +1426,30 @@ TEST_CASE("A circle wall tower spreads its seams round the circle", "[WipeTower]
     CHECK(close == 0);
 }
 
-TEST_CASE("A Type 1 circle wall tower caps its auto brim", "[WipeTower]")
+TEST_CASE("A circle wall tower slices with its auto brim capped", "[WipeTower]")
+{
+    // Two 50 mm cubes on filaments 1 and 2 make a 50 mm tower, whose auto brim would be
+    // 50/100 * 8 = 4 mm; a circle tower's is capped at CIRCLE_WALL_AUTO_BRIM (3 mm) instead.
+    const std::string tower_type = GENERATE("type1", "type2");
+    DynamicPrintConfig config = tower_estimate_config("circle");
+    config.set_deserialize_strict({ { "wipe_tower_type",        tower_type },
+                                    { "wipe_tower_x",           "120"      },
+                                    { "wipe_tower_y",           "120"      },
+                                    { "prime_tower_brim_width", "-1"       } });
+    const std::vector<std::vector<ConfigBase::SetDeserializeItem>> overrides = { {}, { { "extruder", "2" } } };
+    Print print;
+    Model model;
+    init_print({ cube(50), cube(50) }, print, model, config, &overrides);
+    Slic3r::Test::gcode(print);
+    REQUIRE(print.has_wipe_tower());
+    // The printed brim comes in whole loops, so it rounds to within a line width of the cap.
+    const double brim = print.wipe_tower_data().brim_width;
+    INFO("tower type " << tower_type << ", brim " << brim << " mm");
+    CHECK(brim < WipeTower::CIRCLE_WALL_AUTO_BRIM + 0.5);
+    CHECK(brim > WipeTower::CIRCLE_WALL_AUTO_BRIM - 0.5);
+}
+
+TEST_CASE("A circle wall tower caps its auto brim", "[WipeTower]")
 {
     // The auto brim grows with the tower's height up to 8 mm; a circle stands on a wide base, so it
     // stops at CIRCLE_WALL_AUTO_BRIM. Below that the two agree.
